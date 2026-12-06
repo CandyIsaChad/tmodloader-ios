@@ -37,7 +37,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: deps-ios/coreclr-ios-arm64-txm
-          key: coreclr-ios-txm-6d574553-v1
+          key: coreclr-ios-txm-6d574553-v2
 
       - name: Download CoreCLR ios-arm64 TXM runtime
         if: steps.cache-coreclr.outputs.cache-hit != 'true'
