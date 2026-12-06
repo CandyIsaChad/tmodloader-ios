@@ -44,6 +44,7 @@ targets:
       - sdk: CoreHaptics.framework
       - sdk: CoreMedia.framework
       - sdk: CoreMotion.framework
+      - sdk: CoreVideo.framework
       - sdk: Foundation.framework
       - sdk: GameController.framework
       - sdk: Metal.framework

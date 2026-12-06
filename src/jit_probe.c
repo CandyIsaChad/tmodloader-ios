@@ -1,5 +1,6 @@
 #include "jit_probe.h"
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
@@ -57,8 +58,6 @@ static void JIT26Detach(void) {
 
 __attribute__((noinline, optnone, naked))
 static void *JIT26PrepareRegion(void *address, size_t length) {
-    (void)address;
-    (void)length;
     __asm__ volatile(
         "mov x16, #1\n"
         "brk #0xf00d\n"
@@ -95,12 +94,22 @@ void jit_probe_classic_map_jit(char *out, size_t out_len) {
         return;
     }
 
-    pthread_jit_write_protect_np(0);
+    typedef void (*jit_wp_fn)(int);
+    typedef int (*jit_wp_sup_fn)(void);
+    jit_wp_fn jit_wp = (jit_wp_fn)dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_np");
+    jit_wp_sup_fn jit_wp_sup = (jit_wp_sup_fn)dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_supported_np");
+    bool use_wp = (jit_wp != NULL) && (jit_wp_sup == NULL || jit_wp_sup() != 0);
+
+    if (use_wp) {
+        jit_wp(0);
+    }
     uint32_t *code = (uint32_t *)mem;
     code[0] = 0x52800540u; /* movz w0, #42 */
     code[1] = 0xD65F03C0u; /* ret */
     sys_icache_invalidate(mem, 8);
-    pthread_jit_write_protect_np(1);
+    if (use_wp) {
+        jit_wp(1);
+    }
 
     typedef int (*fn_t)(void);
     int ret_val = ((fn_t)mem)();
@@ -110,17 +119,19 @@ void jit_probe_classic_map_jit(char *out, size_t out_len) {
         snprintf(
             out,
             out_len,
-            "MAP_JIT PASS: executed dynamic arm64 code at %p -> returned %d",
+            "MAP_JIT PASS: executed dynamic arm64 code at %p -> returned %d (wp=%s)",
             mem,
-            ret_val
+            ret_val,
+            use_wp ? "yes" : "no"
         );
     } else {
         snprintf(
             out,
             out_len,
-            "MAP_JIT UNEXPECTED: executed at %p -> returned %d (expected 42)",
+            "MAP_JIT UNEXPECTED: executed at %p -> returned %d (expected 42, wp=%s)",
             mem,
-            ret_val
+            ret_val,
+            use_wp ? "yes" : "no"
         );
     }
 #endif
