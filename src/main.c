@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 static FNA3D_Device *g_device = NULL;
 static SDL_Window *g_window = NULL;
@@ -36,10 +37,12 @@ static void log_environment_report(void) {
     char machine[128];
     char os_ver[64];
     char docs_dir[512];
+    char bundle_id[256];
     char line[768];
 
     jit_get_machine_model(machine, sizeof(machine));
     hud_get_ios_info(os_ver, sizeof(os_ver), docs_dir, sizeof(docs_dir));
+    hud_get_bundle_id(bundle_id, sizeof(bundle_id));
 
     uint32_t cs_flags = 0;
     bool cs_ok = jit_get_cs_status(&cs_flags);
@@ -49,7 +52,16 @@ static void log_environment_report(void) {
     int sdl_ver = SDL_GetVersion();
 
     hud_log("------------------------------------------------------------");
-    snprintf(line, sizeof(line), "[SYS] Device: %s | iPadOS: %s | CPUs: %d", machine, os_ver, cpus);
+    snprintf(
+        line,
+        sizeof(line),
+        "[SYS] Device: %s | iPadOS: %s | CPUs: %d | PID: %d | Bundle: %s",
+        machine,
+        os_ver,
+        cpus,
+        (int)getpid(),
+        bundle_id
+    );
     hud_log(line);
 
     snprintf(

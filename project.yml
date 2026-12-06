@@ -11,6 +11,8 @@ targets:
     sources:
       - path: src
       - path: ios/LaunchScreen.storyboard
+      - path: ios/universal.js
+        buildPhase: resources
     info:
       path: ios/Info.plist
     settings:

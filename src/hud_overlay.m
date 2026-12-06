@@ -3,6 +3,7 @@
 #import <UIKit/UIKit.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 @interface TMLHudController : NSObject
 @property (nonatomic, weak) UIView *rootView;
@@ -81,6 +82,9 @@ static TMLHudController *g_hud = nil;
     UIButton *btnJit26 = [self makeButtonWithTitle:@"Test JIT26"
                                              color:[UIColor colorWithRed:0.65 green:0.36 blue:0.16 alpha:1.0]
                                             action:@selector(handleJit26)];
+    UIButton *btnAttach = [self makeButtonWithTitle:@"Attach StikDebug"
+                                              color:[UIColor colorWithRed:0.55 green:0.22 blue:0.48 alpha:1.0]
+                                             action:@selector(handleAttachStikDebug)];
     UIButton *btnCopy = [self makeButtonWithTitle:@"Copy Log"
                                             color:[UIColor colorWithRed:0.34 green:0.32 blue:0.52 alpha:1.0]
                                            action:@selector(handleCopy)];
@@ -88,13 +92,28 @@ static TMLHudController *g_hud = nil;
                                             color:[UIColor colorWithWhite:0.25 alpha:1.0]
                                            action:@selector(handleHide)];
 
+    UIStackView *buttonsRow1 = [[UIStackView alloc] initWithArrangedSubviews:@[
+        btnRefresh, btnMapJit, btnJit26
+    ]];
+    buttonsRow1.translatesAutoresizingMaskIntoConstraints = NO;
+    buttonsRow1.axis = UILayoutConstraintAxisHorizontal;
+    buttonsRow1.spacing = 8.0;
+    buttonsRow1.distribution = UIStackViewDistributionFillProportionally;
+
+    UIStackView *buttonsRow2 = [[UIStackView alloc] initWithArrangedSubviews:@[
+        btnAttach, btnCopy, btnHide
+    ]];
+    buttonsRow2.translatesAutoresizingMaskIntoConstraints = NO;
+    buttonsRow2.axis = UILayoutConstraintAxisHorizontal;
+    buttonsRow2.spacing = 8.0;
+    buttonsRow2.distribution = UIStackViewDistributionFillProportionally;
+
     UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[
-        btnRefresh, btnMapJit, btnJit26, btnCopy, btnHide
+        buttonsRow1, buttonsRow2
     ]];
     buttons.translatesAutoresizingMaskIntoConstraints = NO;
-    buttons.axis = UILayoutConstraintAxisHorizontal;
-    buttons.spacing = 8.0;
-    buttons.distribution = UIStackViewDistributionFillProportionally;
+    buttons.axis = UILayoutConstraintAxisVertical;
+    buttons.spacing = 6.0;
     [self.panelView addSubview:buttons];
 
     self.logView = [[UITextView alloc] init];
@@ -160,6 +179,52 @@ static TMLHudController *g_hud = nil;
     if (self.onJit26) {
         self.onJit26();
     }
+}
+
+- (void)handleAttachStikDebug {
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"com.tmodloaderios.probe";
+    int pid = (int)getpid();
+    NSString *scriptPath = [NSBundle.mainBundle pathForResource:@"universal" ofType:@"js"];
+    NSData *scriptData = scriptPath ? [NSData dataWithContentsOfFile:scriptPath] : nil;
+
+    NSURLComponents *components = [NSURLComponents componentsWithString:@"stikdebug://enable-jit"];
+    NSMutableArray<NSURLQueryItem *> *items = [NSMutableArray arrayWithArray:@[
+        [NSURLQueryItem queryItemWithName:@"bundle-id" value:bundleID],
+        [NSURLQueryItem queryItemWithName:@"pid" value:[NSString stringWithFormat:@"%d", pid]],
+        [NSURLQueryItem queryItemWithName:@"script-name" value:@"universal.js"]
+    ]];
+    if (scriptData.length > 0) {
+        NSString *b64 = [scriptData base64EncodedStringWithOptions:0];
+        b64 = [[[b64 stringByReplacingOccurrencesOfString:@"+" withString:@"-"]
+                     stringByReplacingOccurrencesOfString:@"/" withString:@"_"]
+                     stringByReplacingOccurrencesOfString:@"=" withString:@""];
+        [items addObject:[NSURLQueryItem queryItemWithName:@"script-data" value:b64]];
+    }
+    components.queryItems = items;
+    NSURL *url = components.URL;
+
+    char msg[256];
+    snprintf(
+        msg,
+        sizeof(msg),
+        "[JIT] Requesting StikDebug (bundle=%s pid=%d script=%zu bytes)...",
+        bundleID.UTF8String,
+        pid,
+        (size_t)scriptData.length
+    );
+    hud_log(msg);
+
+    if (!url) {
+        hud_log("[JIT] Failed to construct stikdebug:// URL.");
+        return;
+    }
+    [[UIApplication sharedApplication] openURL:url
+                                       options:@{}
+                             completionHandler:^(BOOL success) {
+        hud_log(success
+            ? "[JIT] Opened StikDebug URL. Once back in app, tap Refresh then Test JIT26."
+            : "[JIT] Failed to open stikdebug:// URL (is StikDebug installed?).");
+    }];
 }
 
 - (void)handleCopy {
@@ -275,6 +340,15 @@ void hud_get_ios_info(char *os_ver, size_t os_len, char *docs_dir, size_t docs_l
             );
             NSString *dir = paths.firstObject ?: @"(none)";
             snprintf(docs_dir, docs_len, "%s", dir.UTF8String);
+        }
+    }
+}
+
+void hud_get_bundle_id(char *bundle_id, size_t len) {
+    @autoreleasepool {
+        if (bundle_id && len > 0) {
+            NSString *bid = NSBundle.mainBundle.bundleIdentifier ?: @"unknown";
+            snprintf(bundle_id, len, "%s", bid.UTF8String);
         }
     }
 }
