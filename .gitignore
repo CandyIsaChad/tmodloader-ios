@@ -1,0 +1,11 @@
+deps-ios/
+build/
+*.xcodeproj/
+*.ipa
+Payload/
+.DS_Store
+Terraria/
+Content/
+*.tmod
+*.vdf
+*.key

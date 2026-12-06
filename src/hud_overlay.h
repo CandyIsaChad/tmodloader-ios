@@ -1,0 +1,28 @@
+#ifndef HUD_OVERLAY_H
+#define HUD_OVERLAY_H
+
+#include <stdbool.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef void (*hud_action_cb)(void);
+
+void hud_attach_to_uikit_window(
+    void *ui_window_ptr,
+    hud_action_cb on_refresh,
+    hud_action_cb on_map_jit,
+    hud_action_cb on_jit26
+);
+
+void hud_log(const char *line);
+void hud_update_gamepad_status(const char *status_line, float norm_x, float norm_y, bool pressed);
+void hud_get_ios_info(char *os_ver, size_t os_len, char *docs_dir, size_t docs_len);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* HUD_OVERLAY_H */

@@ -1,0 +1,52 @@
+name: tModLoaderProbe
+options:
+  bundleIdPrefix: com.tmodloaderios
+  deploymentTarget:
+    iOS: "16.0"
+
+targets:
+  tModLoaderProbe:
+    type: application
+    platform: iOS
+    sources:
+      - path: src
+      - path: ios/LaunchScreen.storyboard
+    info:
+      path: ios/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tmodloaderios.probe
+        ARCHS: arm64
+        SDKROOT: iphoneos
+        IPHONEOS_DEPLOYMENT_TARGET: 16.0
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CLANG_ENABLE_OBJC_ARC: YES
+        HEADER_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/deps-ios/install/include"
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/deps-ios/install/lib"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-ObjC"
+          - "-lFNA3D"
+          - "-lmojoshader"
+          - "-lSDL3"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+    dependencies:
+      - sdk: AVFoundation.framework
+      - sdk: AudioToolbox.framework
+      - sdk: CoreAudio.framework
+      - sdk: CoreBluetooth.framework
+      - sdk: CoreGraphics.framework
+      - sdk: CoreHaptics.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreMotion.framework
+      - sdk: Foundation.framework
+      - sdk: GameController.framework
+      - sdk: Metal.framework
+      - sdk: QuartzCore.framework
+      - sdk: UIKit.framework
+      - sdk: UniformTypeIdentifiers.framework

@@ -1,0 +1,59 @@
+name: Build iOS Probe IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-ios-ipa:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: brew install cmake ninja xcodegen
+
+      - name: Cache iOS static dependencies
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: deps-ios/install
+          key: ios-deps-sdl3-3.4.22-fna3d-05bf025e-${{ hashFiles('scripts/build-deps-ios.sh') }}
+
+      - name: Build SDL3 and FNA3D for ios-arm64
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        run: bash scripts/build-deps-ios.sh
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build iOS app bundle (unsigned Release arm64)
+        run: |
+          xcodebuild \
+            -project tModLoaderProbe.xcodeproj \
+            -scheme tModLoaderProbe \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA
+        run: |
+          rm -rf Payload tModLoaderProbe-ios-arm64.ipa
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/tModLoaderProbe.app Payload/
+          codesign --force --sign - --timestamp=none Payload/tModLoaderProbe.app
+          zip -qry tModLoaderProbe-ios-arm64.ipa Payload
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tModLoaderProbe-ios-arm64
+          path: tModLoaderProbe-ios-arm64.ipa
