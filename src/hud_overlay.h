@@ -14,7 +14,9 @@ void hud_attach_to_uikit_window(
     void *ui_window_ptr,
     hud_action_cb on_refresh,
     hud_action_cb on_map_jit,
-    hud_action_cb on_jit26
+    hud_action_cb on_jit26,
+    hud_action_cb on_boot_coreclr,
+    hud_action_cb on_test_monomod
 );
 
 void hud_log(const char *line);

@@ -2,6 +2,7 @@
 #include <SDL3/SDL_main.h>
 #include <FNA3D.h>
 
+#include "coreclr_host.h"
 #include "hud_overlay.h"
 #include "jit_probe.h"
 
@@ -233,7 +234,14 @@ int main(int argc, char *argv[]) {
         SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER,
         NULL
     );
-    hud_attach_to_uikit_window(ui_window, on_refresh_clicked, on_map_jit_clicked, on_jit26_clicked);
+    hud_attach_to_uikit_window(
+        ui_window,
+        on_refresh_clicked,
+        on_map_jit_clicked,
+        on_jit26_clicked,
+        coreclr_host_boot_async,
+        coreclr_host_test_monomod_async
+    );
 
     if (!g_device) {
         char err_buf[256];
@@ -295,8 +303,8 @@ int main(int argc, char *argv[]) {
 
         float lx = norm_axis(g_gamepad, SDL_GAMEPAD_AXIS_LEFTX);
         float ly = norm_axis(g_gamepad, SDL_GAMEPAD_AXIS_LEFTY);
-        smooth_lx += (lx - smooth_lx) * 0.25f;
-        smooth_ly += (ly - smooth_ly) * 0.25f;
+        smooth_lx += (lx - smooth_lx) * 0.35f;
+        smooth_ly += (ly - smooth_ly) * 0.35f;
         float rx = norm_axis(g_gamepad, SDL_GAMEPAD_AXIS_RIGHTX);
         float ry = norm_axis(g_gamepad, SDL_GAMEPAD_AXIS_RIGHTY);
         float lt = norm_axis(g_gamepad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
@@ -306,6 +314,8 @@ int main(int argc, char *argv[]) {
         bool btn_e = g_gamepad && SDL_GetGamepadButton(g_gamepad, SDL_GAMEPAD_BUTTON_EAST);
         bool btn_w = g_gamepad && SDL_GetGamepadButton(g_gamepad, SDL_GAMEPAD_BUTTON_WEST);
         bool btn_n = g_gamepad && SDL_GetGamepadButton(g_gamepad, SDL_GAMEPAD_BUTTON_NORTH);
+        bool btn_l1 = g_gamepad && SDL_GetGamepadButton(g_gamepad, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
+        bool btn_r1 = g_gamepad && SDL_GetGamepadButton(g_gamepad, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
         bool any_face = btn_s || btn_e || btn_w || btn_n;
 
         Uint64 now = SDL_GetTicks();
@@ -335,14 +345,14 @@ int main(int argc, char *argv[]) {
             last_fps_tick = now;
         }
 
-        if (now - last_hud_tick >= 66) {
+        if (now - last_hud_tick >= 16) {
             last_hud_tick = now;
             char status[256];
             if (g_gamepad) {
                 snprintf(
                     status,
                     sizeof(status),
-                    "FPS: %.1f | DualSense L(%.2f,%.2f) R(%.2f,%.2f) LT:%.2f RT:%.2f | %s%s%s%s",
+                    "FPS: %.1f | DualSense L(%.2f,%.2f) R(%.2f,%.2f) LT:%.2f RT:%.2f | %s%s%s%s%s%s",
                     fps,
                     lx,
                     ly,
@@ -353,7 +363,9 @@ int main(int argc, char *argv[]) {
                     btn_s ? "X " : "",
                     btn_e ? "O " : "",
                     btn_w ? "[] " : "",
-                    btn_n ? "/\\ " : ""
+                    btn_n ? "/\\ " : "",
+                    btn_l1 ? "L1 " : "",
+                    btn_r1 ? "R1 " : ""
                 );
             } else {
                 snprintf(status, sizeof(status), "FPS: %.1f | Gamepad: none (pair DualSense to test sticks)", fps);

@@ -16,6 +16,18 @@ void jit_get_machine_model(char *buf, size_t len);
 void jit_probe_classic_map_jit(char *out, size_t out_len);
 void jit_probe_stikdebug_jit26(char *out, size_t out_len);
 
+bool jit_txm_acquire_pool(
+    size_t total_size,
+    void **out_rx,
+    void **out_rw,
+    double *out_ms,
+    char *err_buf,
+    size_t err_len
+);
+void jit_txm_set_trampoline_region(void *rx, void *rw, size_t size);
+bool tml_txm_alloc_trampoline(size_t size, void **out_rx, void **out_rw);
+void tml_txm_flush_icache(void *rx, size_t size);
+
 #ifdef __cplusplus
 }
 #endif

@@ -17,6 +17,8 @@
 @property (nonatomic, assign) hud_action_cb onRefresh;
 @property (nonatomic, assign) hud_action_cb onMapJit;
 @property (nonatomic, assign) hud_action_cb onJit26;
+@property (nonatomic, assign) hud_action_cb onBootCoreClr;
+@property (nonatomic, assign) hud_action_cb onTestMonoMod;
 @end
 
 static TMLHudController *g_hud = nil;
@@ -61,7 +63,7 @@ static NSMutableArray<NSString *> *g_pendingLogs = nil;
 
     self.titleLabel = [[UILabel alloc] init];
     self.titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    self.titleLabel.text = @"tModLoader iOS Probe (M1: FNA3D Metal + DualSense + JIT)";
+    self.titleLabel.text = @"tModLoader iOS Probe (M2: CoreCLR RyuJIT + MonoMod + FNA3D)";
     self.titleLabel.textColor = [UIColor colorWithRed:0.45 green:0.88 blue:1.0 alpha:1.0];
     self.titleLabel.font = [UIFont monospacedSystemFontOfSize:15.0 weight:UIFontWeightBold];
     [self.panelView addSubview:self.titleLabel];
@@ -83,6 +85,12 @@ static NSMutableArray<NSString *> *g_pendingLogs = nil;
     UIButton *btnJit26 = [self makeButtonWithTitle:@"Test JIT26"
                                              color:[UIColor colorWithRed:0.65 green:0.36 blue:0.16 alpha:1.0]
                                             action:@selector(handleJit26)];
+    UIButton *btnBootClr = [self makeButtonWithTitle:@"Boot CoreCLR"
+                                               color:[UIColor colorWithRed:0.12 green:0.48 blue:0.65 alpha:1.0]
+                                              action:@selector(handleBootCoreClr)];
+    UIButton *btnMonoMod = [self makeButtonWithTitle:@"Test MonoMod"
+                                               color:[UIColor colorWithRed:0.48 green:0.32 blue:0.72 alpha:1.0]
+                                              action:@selector(handleTestMonoMod)];
     UIButton *btnAttach = [self makeButtonWithTitle:@"Attach StikDebug"
                                               color:[UIColor colorWithRed:0.55 green:0.22 blue:0.48 alpha:1.0]
                                              action:@selector(handleAttachStikDebug)];
@@ -94,7 +102,7 @@ static NSMutableArray<NSString *> *g_pendingLogs = nil;
                                            action:@selector(handleHide)];
 
     UIStackView *buttonsRow1 = [[UIStackView alloc] initWithArrangedSubviews:@[
-        btnRefresh, btnMapJit, btnJit26
+        btnRefresh, btnJit26, btnBootClr, btnMonoMod
     ]];
     buttonsRow1.translatesAutoresizingMaskIntoConstraints = NO;
     buttonsRow1.axis = UILayoutConstraintAxisHorizontal;
@@ -102,7 +110,7 @@ static NSMutableArray<NSString *> *g_pendingLogs = nil;
     buttonsRow1.distribution = UIStackViewDistributionFillProportionally;
 
     UIStackView *buttonsRow2 = [[UIStackView alloc] initWithArrangedSubviews:@[
-        btnAttach, btnCopy, btnHide
+        btnAttach, btnMapJit, btnCopy, btnHide
     ]];
     buttonsRow2.translatesAutoresizingMaskIntoConstraints = NO;
     buttonsRow2.axis = UILayoutConstraintAxisHorizontal;
@@ -179,6 +187,18 @@ static NSMutableArray<NSString *> *g_pendingLogs = nil;
 - (void)handleJit26 {
     if (self.onJit26) {
         self.onJit26();
+    }
+}
+
+- (void)handleBootCoreClr {
+    if (self.onBootCoreClr) {
+        self.onBootCoreClr();
+    }
+}
+
+- (void)handleTestMonoMod {
+    if (self.onTestMonoMod) {
+        self.onTestMonoMod();
     }
 }
 
@@ -263,7 +283,9 @@ void hud_attach_to_uikit_window(
     void *ui_window_ptr,
     hud_action_cb on_refresh,
     hud_action_cb on_map_jit,
-    hud_action_cb on_jit26
+    hud_action_cb on_jit26,
+    hud_action_cb on_boot_coreclr,
+    hud_action_cb on_test_monomod
 ) {
     if (!ui_window_ptr) {
         return;
@@ -274,6 +296,8 @@ void hud_attach_to_uikit_window(
         g_hud.onRefresh = on_refresh;
         g_hud.onMapJit = on_map_jit;
         g_hud.onJit26 = on_jit26;
+        g_hud.onBootCoreClr = on_boot_coreclr;
+        g_hud.onTestMonoMod = on_test_monomod;
         [g_hud attachToWindow:window];
 
         NSArray<NSString *> *pending = nil;

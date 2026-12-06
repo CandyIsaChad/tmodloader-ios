@@ -13,6 +13,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
       - name: Install build tools
         run: brew install cmake ninja xcodegen
 
@@ -26,6 +31,28 @@ jobs:
       - name: Build SDL3 and FNA3D for ios-arm64
         if: steps.cache-deps.outputs.cache-hit != 'true'
         run: bash scripts/build-deps-ios.sh
+
+      - name: Cache CoreCLR ios-arm64 TXM runtime
+        id: cache-coreclr
+        uses: actions/cache@v4
+        with:
+          path: deps-ios/coreclr-ios-arm64-txm
+          key: coreclr-ios-txm-6d574553-v1
+
+      - name: Download CoreCLR ios-arm64 TXM runtime
+        if: steps.cache-coreclr.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p deps-ios
+          gh release download coreclr-ios-txm --pattern coreclr-ios-arm64-txm.tar.gz --dir deps-ios --clobber
+          tar -C deps-ios -xzf deps-ios/coreclr-ios-arm64-txm.tar.gz
+          rm -f deps-ios/coreclr-ios-arm64-txm.tar.gz
+
+      - name: Build ManagedProbe and DynamicPlugin
+        run: |
+          dotnet publish managed/ManagedProbe/ManagedProbe.csproj -c Release -o build/managed-probe
+          dotnet build managed/DynamicPlugin/DynamicPlugin.csproj -c Release -o build/dynamic-plugin
 
       - name: Generate Xcode project
         run: xcodegen generate
@@ -44,13 +71,40 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             build
 
-      - name: Package IPA
+      - name: Package IPA with CoreCLR + MonoMod + BCL
         run: |
           rm -rf Payload tModLoaderProbe-ios-arm64.ipa
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/tModLoaderProbe.app Payload/
-          codesign --force --sign - --timestamp=none Payload/tModLoaderProbe.app
+
+          APP_DIR="Payload/tModLoaderProbe.app"
+          mkdir -p "$APP_DIR/Frameworks" "$APP_DIR/dotnet/plugins"
+
+          for lib in \
+            libcoreclr.dylib \
+            libclrjit.dylib \
+            libSystem.Native.dylib \
+            libSystem.Globalization.Native.dylib \
+            libSystem.IO.Compression.Native.dylib \
+            libSystem.Net.Security.Native.dylib \
+            libSystem.Security.Cryptography.Native.Apple.dylib
+          do
+            cp "deps-ios/coreclr-ios-arm64-txm/native/$lib" "$APP_DIR/Frameworks/"
+          done
+
+          echo "==> Checking Framework dylib dependencies:"
+          otool -L "$APP_DIR/Frameworks/"*.dylib
+
+          cp deps-ios/coreclr-ios-arm64-txm/managed/*.dll "$APP_DIR/dotnet/"
+          cp -n build/managed-probe/*.dll "$APP_DIR/dotnet/" || true
+          cp build/dynamic-plugin/DynamicPlugin.dll "$APP_DIR/dotnet/plugins/"
+
+          echo "==> Signing Frameworks and App Bundle:"
+          codesign --force --sign - --timestamp=none "$APP_DIR/Frameworks/"*.dylib
+          codesign --force --sign - --timestamp=none "$APP_DIR"
+
           zip -qry tModLoaderProbe-ios-arm64.ipa Payload
+          ls -lh tModLoaderProbe-ios-arm64.ipa
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4

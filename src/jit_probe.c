@@ -21,6 +21,16 @@
 
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 
+static pthread_mutex_t g_txm_mutex = PTHREAD_MUTEX_INITIALIZER;
+static void *g_pool_rx = NULL;
+static void *g_pool_rw = NULL;
+static size_t g_pool_size = 0;
+
+static void *g_tramp_rx = NULL;
+static void *g_tramp_rw = NULL;
+static size_t g_tramp_size = 0;
+static size_t g_tramp_offset = 0;
+
 bool jit_get_cs_status(uint32_t *out_flags) {
     uint32_t flags = 0;
     if (csops(getpid(), CS_OPS_STATUS, &flags, sizeof(flags)) == 0) {
@@ -89,6 +99,139 @@ static double elapsed_ms(struct timespec a, struct timespec b) {
     double sec = (double)(b.tv_sec - a.tv_sec);
     double nsec = (double)(b.tv_nsec - a.tv_nsec);
     return sec * 1000.0 + nsec / 1000000.0;
+}
+
+static bool jit26_prepare_and_remap(
+    size_t pool_size,
+    bool call_detach,
+    void **out_rx,
+    void **out_rw,
+    double *out_ms,
+    int *out_detach_trap,
+    char *err_buf,
+    size_t err_len
+) {
+    uint32_t flags = 0;
+    if (!jit_get_cs_status(&flags) || (flags & CS_DEBUGGED) == 0) {
+        snprintf(
+            err_buf,
+            err_len,
+            "JIT26 BLOCKED: CS_DEBUGGED is NOT set (csops=0x%08x). Tap 'Attach StikDebug' or enable StikDebug universal.js in LiveContainer first.",
+            flags
+        );
+        return false;
+    }
+
+    struct sigaction sa;
+    struct sigaction old_sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = jit_sigtrap_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGTRAP, &sa, &old_sa);
+
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+
+    g_jit_trap_caught = 0;
+    g_expecting_jit_trap = 1;
+    void *rx = JIT26PrepareRegion(NULL, pool_size);
+    g_expecting_jit_trap = 0;
+
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+
+    if (g_jit_trap_caught) {
+        sigaction(SIGTRAP, &old_sa, NULL);
+        snprintf(
+            err_buf,
+            err_len,
+            "JIT26 NOT ATTACHED (SIGTRAP caught cleanly): StikDebug universal.js is not actively listening. Tap 'Attach StikDebug' or select universal.js in LiveContainer's JIT settings."
+        );
+        return false;
+    }
+
+    if (rx == NULL || rx == MAP_FAILED) {
+        sigaction(SIGTRAP, &old_sa, NULL);
+        snprintf(
+            err_buf,
+            err_len,
+            "JIT26 FAIL: JIT26PrepareRegion(NULL, %zu) returned %p",
+            pool_size,
+            rx
+        );
+        return false;
+    }
+
+    vm_address_t rw_addr = 0;
+    vm_prot_t cur_prot = VM_PROT_NONE;
+    vm_prot_t max_prot = VM_PROT_NONE;
+    kern_return_t kr = vm_remap(
+        mach_task_self(),
+        &rw_addr,
+        pool_size,
+        0,
+        VM_FLAGS_ANYWHERE,
+        mach_task_self(),
+        (vm_address_t)rx,
+        FALSE,
+        &cur_prot,
+        &max_prot,
+        VM_INHERIT_NONE
+    );
+    if (kr != KERN_SUCCESS) {
+        sigaction(SIGTRAP, &old_sa, NULL);
+        vm_deallocate(mach_task_self(), (vm_address_t)rx, pool_size);
+        snprintf(
+            err_buf,
+            err_len,
+            "JIT26 FAIL: vm_remap(rx=%p, size=%zu) failed (kr=%d, cur=0x%x, max=0x%x)",
+            rx,
+            pool_size,
+            kr,
+            cur_prot,
+            max_prot
+        );
+        return false;
+    }
+
+    kern_return_t kr_prot = vm_protect(
+        mach_task_self(),
+        rw_addr,
+        pool_size,
+        FALSE,
+        VM_PROT_READ | VM_PROT_WRITE
+    );
+    if (kr_prot != KERN_SUCCESS) {
+        sigaction(SIGTRAP, &old_sa, NULL);
+        vm_deallocate(mach_task_self(), rw_addr, pool_size);
+        vm_deallocate(mach_task_self(), (vm_address_t)rx, pool_size);
+        snprintf(
+            err_buf,
+            err_len,
+            "JIT26 FAIL: vm_protect(RW) failed (kr=%d, cur=0x%x, max=0x%x)",
+            kr_prot,
+            cur_prot,
+            max_prot
+        );
+        return false;
+    }
+
+    int detach_trap = 0;
+    if (call_detach) {
+        g_jit_trap_caught = 0;
+        g_expecting_jit_trap = 1;
+        JIT26Detach();
+        g_expecting_jit_trap = 0;
+        detach_trap = (int)g_jit_trap_caught;
+    }
+
+    sigaction(SIGTRAP, &old_sa, NULL);
+
+    if (out_rx) *out_rx = rx;
+    if (out_rw) *out_rw = (void *)rw_addr;
+    if (out_ms) *out_ms = elapsed_ms(t0, t1);
+    if (out_detach_trap) *out_detach_trap = detach_trap;
+    return true;
 }
 #endif
 
@@ -168,114 +311,18 @@ void jit_probe_stikdebug_jit26(char *out, size_t out_len) {
     snprintf(out, out_len, "JIT26 probe requires arm64.");
     return;
 #else
-    uint32_t flags = 0;
-    if (!jit_get_cs_status(&flags) || (flags & CS_DEBUGGED) == 0) {
-        snprintf(
-            out,
-            out_len,
-            "JIT26 BLOCKED: CS_DEBUGGED is NOT set (csops=0x%08x). Tap 'Attach StikDebug' or enable StikDebug universal.js in LiveContainer first.",
-            flags
-        );
-        return;
-    }
-
     const size_t pool_size = 1024 * 1024; /* 1 MiB (64 x 16 KiB pages) */
+    void *rx = NULL;
+    void *rw = NULL;
+    double ms = 0.0;
+    int detach_trap = 0;
 
-    struct sigaction sa;
-    struct sigaction old_sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_sigaction = jit_sigtrap_handler;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_SIGINFO;
-    sigaction(SIGTRAP, &sa, &old_sa);
-
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-
-    g_jit_trap_caught = 0;
-    g_expecting_jit_trap = 1;
-    void *rx = JIT26PrepareRegion(NULL, pool_size);
-    g_expecting_jit_trap = 0;
-
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-
-    if (g_jit_trap_caught) {
-        sigaction(SIGTRAP, &old_sa, NULL);
-        snprintf(
-            out,
-            out_len,
-            "JIT26 NOT ATTACHED (SIGTRAP caught cleanly): StikDebug universal.js is not actively listening. Tap 'Attach StikDebug' or select universal.js in LiveContainer's JIT settings."
-        );
-        return;
-    }
-
-    if (rx == NULL || rx == MAP_FAILED) {
-        sigaction(SIGTRAP, &old_sa, NULL);
-        snprintf(
-            out,
-            out_len,
-            "JIT26 FAIL: JIT26PrepareRegion(NULL, %zu) returned %p",
-            pool_size,
-            rx
-        );
-        return;
-    }
-
-    vm_address_t rw_addr = 0;
-    vm_prot_t cur_prot = VM_PROT_NONE;
-    vm_prot_t max_prot = VM_PROT_NONE;
-    kern_return_t kr = vm_remap(
-        mach_task_self(),
-        &rw_addr,
-        pool_size,
-        0,
-        VM_FLAGS_ANYWHERE,
-        mach_task_self(),
-        (vm_address_t)rx,
-        FALSE,
-        &cur_prot,
-        &max_prot,
-        VM_INHERIT_NONE
-    );
-    if (kr != KERN_SUCCESS) {
-        sigaction(SIGTRAP, &old_sa, NULL);
-        vm_deallocate(mach_task_self(), (vm_address_t)rx, pool_size);
-        snprintf(
-            out,
-            out_len,
-            "JIT26 FAIL: vm_remap(rx=%p) failed (kr=%d, cur=0x%x, max=0x%x)",
-            rx,
-            kr,
-            cur_prot,
-            max_prot
-        );
-        return;
-    }
-
-    kern_return_t kr_prot = vm_protect(
-        mach_task_self(),
-        rw_addr,
-        pool_size,
-        FALSE,
-        VM_PROT_READ | VM_PROT_WRITE
-    );
-    if (kr_prot != KERN_SUCCESS) {
-        sigaction(SIGTRAP, &old_sa, NULL);
-        vm_deallocate(mach_task_self(), rw_addr, pool_size);
-        vm_deallocate(mach_task_self(), (vm_address_t)rx, pool_size);
-        snprintf(
-            out,
-            out_len,
-            "JIT26 FAIL: vm_protect(RW) failed (kr=%d, cur=0x%x, max=0x%x)",
-            kr_prot,
-            cur_prot,
-            max_prot
-        );
+    if (!jit26_prepare_and_remap(pool_size, false, &rx, &rw, &ms, &detach_trap, out, out_len)) {
         return;
     }
 
     typedef int (*fn_t)(void);
-    volatile uint32_t *rw_code = (volatile uint32_t *)rw_addr;
+    volatile uint32_t *rw_code = (volatile uint32_t *)rw;
 
     rw_code[0] = 0x5280A720u; /* movz w0, #1337 */
     rw_code[1] = 0xD65F03C0u; /* ret */
@@ -287,11 +334,19 @@ void jit_probe_stikdebug_jit26(char *out, size_t out_len) {
     sys_icache_invalidate(rx, 8);
     int r2 = ((fn_t)rx)();
 
+    struct sigaction sa;
+    struct sigaction old_sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = jit_sigtrap_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGTRAP, &sa, &old_sa);
+
     g_jit_trap_caught = 0;
     g_expecting_jit_trap = 1;
     JIT26Detach();
     g_expecting_jit_trap = 0;
-    int detach_trap = (int)g_jit_trap_caught;
+    detach_trap = (int)g_jit_trap_caught;
 
     sigaction(SIGTRAP, &old_sa, NULL);
 
@@ -300,20 +355,96 @@ void jit_probe_stikdebug_jit26(char *out, size_t out_len) {
     sys_icache_invalidate(rx, 8);
     int r3 = ((fn_t)rx)();
 
-    vm_deallocate(mach_task_self(), rw_addr, pool_size);
+    vm_deallocate(mach_task_self(), (vm_address_t)rw, pool_size);
     vm_deallocate(mach_task_self(), (vm_address_t)rx, pool_size);
 
     snprintf(
         out,
         out_len,
         "JIT26 PASS (1 MiB in %.1f ms): rx=%p rw=%p | r1=%d r2=%d post-detach r3=%d | detach_trap=%d",
-        elapsed_ms(t0, t1),
+        ms,
         rx,
-        (void *)rw_addr,
+        rw,
         r1,
         r2,
         r3,
         detach_trap
     );
 #endif
+}
+
+bool jit_txm_acquire_pool(
+    size_t total_size,
+    void **out_rx,
+    void **out_rw,
+    double *out_ms,
+    char *err_buf,
+    size_t err_len
+) {
+#if !defined(__aarch64__)
+    snprintf(err_buf, err_len, "TXM JIT pool requires arm64.");
+    return false;
+#else
+    pthread_mutex_lock(&g_txm_mutex);
+    if (g_pool_rx != NULL && g_pool_rw != NULL && g_pool_size >= total_size) {
+        if (out_rx) *out_rx = g_pool_rx;
+        if (out_rw) *out_rw = g_pool_rw;
+        if (out_ms) *out_ms = 0.0;
+        pthread_mutex_unlock(&g_txm_mutex);
+        return true;
+    }
+
+    void *rx = NULL;
+    void *rw = NULL;
+    double ms = 0.0;
+    int detach_trap = 0;
+    if (!jit26_prepare_and_remap(total_size, true, &rx, &rw, &ms, &detach_trap, err_buf, err_len)) {
+        pthread_mutex_unlock(&g_txm_mutex);
+        return false;
+    }
+
+    g_pool_rx = rx;
+    g_pool_rw = rw;
+    g_pool_size = total_size;
+
+    if (out_rx) *out_rx = rx;
+    if (out_rw) *out_rw = rw;
+    if (out_ms) *out_ms = ms;
+    pthread_mutex_unlock(&g_txm_mutex);
+    return true;
+#endif
+}
+
+void jit_txm_set_trampoline_region(void *rx, void *rw, size_t size) {
+    pthread_mutex_lock(&g_txm_mutex);
+    g_tramp_rx = rx;
+    g_tramp_rw = rw;
+    g_tramp_size = size;
+    g_tramp_offset = 0;
+    pthread_mutex_unlock(&g_txm_mutex);
+}
+
+__attribute__((visibility("default")))
+bool tml_txm_alloc_trampoline(size_t size, void **out_rx, void **out_rw) {
+    if (size == 0) {
+        return false;
+    }
+    size_t aligned = (size + 15u) & ~(size_t)15u;
+    pthread_mutex_lock(&g_txm_mutex);
+    if (g_tramp_rx == NULL || g_tramp_rw == NULL || aligned > g_tramp_size - g_tramp_offset) {
+        pthread_mutex_unlock(&g_txm_mutex);
+        return false;
+    }
+    if (out_rx) *out_rx = (uint8_t *)g_tramp_rx + g_tramp_offset;
+    if (out_rw) *out_rw = (uint8_t *)g_tramp_rw + g_tramp_offset;
+    g_tramp_offset += aligned;
+    pthread_mutex_unlock(&g_txm_mutex);
+    return true;
+}
+
+__attribute__((visibility("default")))
+void tml_txm_flush_icache(void *rx, size_t size) {
+    if (rx != NULL && size > 0) {
+        sys_icache_invalidate(rx, size);
+    }
 }

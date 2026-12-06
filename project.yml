@@ -35,6 +35,9 @@ targets:
           - "-lFNA3D"
           - "-lmojoshader"
           - "-lSDL3"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
     dependencies:
