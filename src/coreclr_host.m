@@ -106,6 +106,7 @@ static void *boot_coreclr_worker(void *arg) {
     @autoreleasepool {
         char msg[1024];
         crash_trace_reset();
+        crash_trace_capture_stdio();
 
         if (g_clr_initialized) {
             crash_trace_step("[STEP 0] CoreCLR already initialized. Running ManagedProbe core tests...");

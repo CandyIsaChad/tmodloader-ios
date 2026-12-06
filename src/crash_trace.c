@@ -2,12 +2,14 @@
 #include "hud_overlay.h"
 
 #include <dlfcn.h>
+#include <execinfo.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
@@ -96,6 +98,45 @@ static const char *classify_ptr(uintptr_t ptr) {
     return "OTHER";
 }
 
+static void log_frame_symbol(const char *tag, uintptr_t addr) {
+    if (addr == 0) {
+        return;
+    }
+
+    Dl_info dl;
+    uintptr_t lookup = addr;
+    int ok = dladdr((const void *)lookup, &dl);
+    if (ok == 0 && (addr >> 40) != 0) {
+        lookup = addr & (uintptr_t)0x0000007fffffffffULL;
+        ok = dladdr((const void *)lookup, &dl);
+    }
+
+    char sym[512];
+    int n = 0;
+    if (ok != 0) {
+        const char *fname = dl.dli_fname ? strrchr(dl.dli_fname, '/') : NULL;
+        const char *img = fname ? (fname + 1) : (dl.dli_fname ? dl.dli_fname : "?");
+        unsigned long off = (unsigned long)(lookup - (uintptr_t)dl.dli_fbase);
+        unsigned long soff = dl.dli_saddr ? (unsigned long)(lookup - (uintptr_t)dl.dli_saddr) : 0;
+        n = snprintf(
+            sym,
+            sizeof(sym),
+            "[CRASH %s] %s + 0x%lx | sym=%s + 0x%lx\n",
+            tag,
+            img,
+            off,
+            dl.dli_sname ? dl.dli_sname : "(none)",
+            soff
+        );
+    } else {
+        n = snprintf(sym, sizeof(sym), "[CRASH %s] 0x%016lx (no dladdr)\n", tag, (unsigned long)addr);
+    }
+
+    if (n > 0) {
+        append_raw(sym, (size_t)(n < (int)sizeof(sym) ? n : (int)sizeof(sym) - 1));
+    }
+}
+
 static void crash_signal_handler(int sig, siginfo_t *info, void *uctx) {
     char line[512];
     char hex_pc[20] = "n/a";
@@ -165,51 +206,37 @@ static void crash_signal_handler(int sig, siginfo_t *info, void *uctx) {
 
     append_raw(line, pos);
 
-    /* Best-effort symbolication of PC and LR */
-    if (pc != 0) {
-        Dl_info dl_pc;
-        if (dladdr((const void *)pc, &dl_pc) != 0) {
-            char sym[512];
-            const char *fname = dl_pc.dli_fname ? strrchr(dl_pc.dli_fname, '/') : NULL;
-            const char *img = fname ? (fname + 1) : (dl_pc.dli_fname ? dl_pc.dli_fname : "?");
-            unsigned long off = (unsigned long)(pc - (uintptr_t)dl_pc.dli_fbase);
-            unsigned long soff = dl_pc.dli_saddr ? (unsigned long)(pc - (uintptr_t)dl_pc.dli_saddr) : 0;
-            int n = snprintf(
-                sym,
-                sizeof(sym),
-                "[CRASH PC] %s + 0x%lx | sym=%s + 0x%lx\n",
-                img,
-                off,
-                dl_pc.dli_sname ? dl_pc.dli_sname : "(none)",
-                soff
-            );
-            if (n > 0) {
-                append_raw(sym, (size_t)(n < (int)sizeof(sym) ? n : (int)sizeof(sym) - 1));
+    /* Best-effort symbolication of PC, LR, and full native stack trace */
+    log_frame_symbol("PC", pc);
+    log_frame_symbol("LR", lr);
+
+    void *frames[32];
+    int nframes = backtrace(frames, 32);
+    for (int i = 0; i < nframes; i++) {
+        char tag[16];
+        snprintf(tag, sizeof(tag), "BT #%02d", i);
+        log_frame_symbol(tag, (uintptr_t)frames[i]);
+    }
+
+#if defined(__aarch64__)
+    if (nframes <= 2 && uctx != NULL) {
+        ucontext_t *uc = (ucontext_t *)uctx;
+        uintptr_t sp = (uintptr_t)uc->uc_mcontext->__ss.__sp;
+        uintptr_t fp = (uintptr_t)uc->uc_mcontext->__ss.__fp;
+        for (int i = 0; i < 24 && fp != 0 && (fp & 7u) == 0 && fp >= sp && (fp - sp) < (8u * 1024u * 1024u); i++) {
+            const uintptr_t *pair = (const uintptr_t *)fp;
+            uintptr_t next_fp = pair[0];
+            uintptr_t ret_pc = pair[1];
+            char tag[16];
+            snprintf(tag, sizeof(tag), "FP #%02d", i);
+            log_frame_symbol(tag, ret_pc);
+            if (next_fp <= fp || (next_fp - fp) >= (8u * 1024u * 1024u)) {
+                break;
             }
+            fp = next_fp;
         }
     }
-    if (lr != 0) {
-        Dl_info dl_lr;
-        if (dladdr((const void *)lr, &dl_lr) != 0) {
-            char sym[512];
-            const char *fname = dl_lr.dli_fname ? strrchr(dl_lr.dli_fname, '/') : NULL;
-            const char *img = fname ? (fname + 1) : (dl_lr.dli_fname ? dl_lr.dli_fname : "?");
-            unsigned long off = (unsigned long)(lr - (uintptr_t)dl_lr.dli_fbase);
-            unsigned long soff = dl_lr.dli_saddr ? (unsigned long)(lr - (uintptr_t)dl_lr.dli_saddr) : 0;
-            int n = snprintf(
-                sym,
-                sizeof(sym),
-                "[CRASH LR] %s + 0x%lx | sym=%s + 0x%lx\n",
-                img,
-                off,
-                dl_lr.dli_sname ? dl_lr.dli_sname : "(none)",
-                soff
-            );
-            if (n > 0) {
-                append_raw(sym, (size_t)(n < (int)sizeof(sym) ? n : (int)sizeof(sym) - 1));
-            }
-        }
-    }
+#endif
 
     signal(sig, SIG_DFL);
     raise(sig);
@@ -226,10 +253,24 @@ void crash_trace_init(const char *docs_dir) {
         return;
     }
 
-    char buf[8192];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    const size_t max_bytes = 32768;
+    char *buf = (char *)malloc(max_bytes);
+    if (!buf) {
+        close(fd);
+        return;
+    }
+
+    off_t file_size = lseek(fd, 0, SEEK_END);
+    if (file_size > (off_t)(max_bytes - 1)) {
+        lseek(fd, -(off_t)(max_bytes - 1), SEEK_END);
+    } else {
+        lseek(fd, 0, SEEK_SET);
+    }
+
+    ssize_t n = read(fd, buf, max_bytes - 1);
     close(fd);
     if (n <= 0) {
+        free(buf);
         return;
     }
     buf[n] = '\0';
@@ -252,6 +293,24 @@ void crash_trace_init(const char *docs_dir) {
         }
     }
     hud_log("=== END PREVIOUS BOOT TRACE ===");
+    free(buf);
+}
+
+void crash_trace_capture_stdio(void) {
+    if (g_trace_path[0] == '\0') {
+        return;
+    }
+    int fd = open(g_trace_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) {
+        return;
+    }
+    fflush(stdout);
+    fflush(stderr);
+    dup2(fd, STDOUT_FILENO);
+    dup2(fd, STDERR_FILENO);
+    close(fd);
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
 }
 
 void crash_trace_reset(void) {
