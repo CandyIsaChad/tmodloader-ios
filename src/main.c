@@ -188,7 +188,7 @@ int main(int argc, char *argv[]) {
 
     FNA3D_HookLogFunctions(fna_log_info, fna_log_warn, fna_log_error);
 
-    SDL_SetHint("FNA3D_FORCE_DRIVER", "SDL");
+    SDL_SetHint("FNA3D_FORCE_DRIVER", "Metal");
     SDL_SetHint(SDL_HINT_GPU_DRIVER, "metal");
 
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_EVENTS)) {
@@ -249,6 +249,8 @@ int main(int argc, char *argv[]) {
     Uint64 last_hud_tick = last_fps_tick;
     Uint32 frames = 0;
     float fps = 0.0f;
+    float smooth_lx = 0.0f;
+    float smooth_ly = 0.0f;
 
     while (running) {
         SDL_Event ev;
@@ -293,6 +295,8 @@ int main(int argc, char *argv[]) {
 
         float lx = norm_axis(g_gamepad, SDL_GAMEPAD_AXIS_LEFTX);
         float ly = norm_axis(g_gamepad, SDL_GAMEPAD_AXIS_LEFTY);
+        smooth_lx += (lx - smooth_lx) * 0.25f;
+        smooth_ly += (ly - smooth_ly) * 0.25f;
         float rx = norm_axis(g_gamepad, SDL_GAMEPAD_AXIS_RIGHTX);
         float ry = norm_axis(g_gamepad, SDL_GAMEPAD_AXIS_RIGHTY);
         float lt = norm_axis(g_gamepad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
@@ -354,7 +358,7 @@ int main(int argc, char *argv[]) {
             } else {
                 snprintf(status, sizeof(status), "FPS: %.1f | Gamepad: none (pair DualSense to test sticks)", fps);
             }
-            hud_update_gamepad_status(status, lx, ly, any_face);
+            hud_update_gamepad_status(status, smooth_lx, smooth_ly, any_face);
         }
     }
 

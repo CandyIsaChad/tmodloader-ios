@@ -20,6 +20,7 @@
 @end
 
 static TMLHudController *g_hud = nil;
+static NSMutableArray<NSString *> *g_pendingLogs = nil;
 
 @implementation TMLHudController
 
@@ -274,6 +275,17 @@ void hud_attach_to_uikit_window(
         g_hud.onMapJit = on_map_jit;
         g_hud.onJit26 = on_jit26;
         [g_hud attachToWindow:window];
+
+        NSArray<NSString *> *pending = nil;
+        @synchronized([TMLHudController class]) {
+            if (g_pendingLogs.count > 0) {
+                pending = [g_pendingLogs copy];
+                [g_pendingLogs removeAllObjects];
+            }
+        }
+        for (NSString *entry in pending) {
+            [g_hud appendLogLine:entry];
+        }
     };
     if ([NSThread isMainThread]) {
         setup();
@@ -290,6 +302,14 @@ void hud_log(const char *line) {
     NSString *str = [NSString stringWithUTF8String:line] ?: @"(invalid utf8)";
     NSLog(@"%@", str);
     if (!g_hud) {
+        @synchronized([TMLHudController class]) {
+            if (!g_pendingLogs) {
+                g_pendingLogs = [NSMutableArray array];
+            }
+            if (g_pendingLogs.count < 256) {
+                [g_pendingLogs addObject:str];
+            }
+        }
         return;
     }
     dispatch_block_t block = ^{
