@@ -1,4 +1,5 @@
 #import "coreclr_host.h"
+#import "crash_trace.h"
 #import "hud_overlay.h"
 #import "jit_probe.h"
 
@@ -47,7 +48,11 @@ static NSString *g_plugins_dir = nil;
 static void coreclr_error_writer(const char *message) {
     char buf[1024];
     snprintf(buf, sizeof(buf), "[CLR ERR] %s", message ? message : "(null)");
-    hud_log(buf);
+    crash_trace_step(buf);
+}
+
+static void managed_trace_log(const char *message) {
+    crash_trace_step(message ? message : "(null)");
 }
 
 static bool spawn_8mb_thread(void *(*fn)(void *)) {
@@ -92,8 +97,11 @@ static NSString *build_tpa_list(NSString *dotnetDir, NSUInteger *outCount) {
 static void *boot_coreclr_worker(void *arg) {
     (void)arg;
     @autoreleasepool {
+        char msg[1024];
+        crash_trace_reset();
+
         if (g_clr_initialized) {
-            hud_log("[CLR] CoreCLR is already initialized. Running ManagedProbe core tests...");
+            crash_trace_step("[STEP 0] CoreCLR already initialized. Running ManagedProbe core tests...");
         } else {
             const size_t total_pool = 64u * 1024u * 1024u;
             const size_t clr_pool = 56u * 1024u * 1024u;
@@ -104,24 +112,24 @@ static void *boot_coreclr_worker(void *arg) {
             double ms = 0.0;
             char err_buf[512];
 
-            hud_log("[CLR] Acquiring 64 MiB TXM JIT pool via JIT26 + vm_remap...");
+            crash_trace_step("[STEP 1] Acquiring 64 MiB TXM JIT pool via JIT26 + vm_remap...");
             if (!jit_txm_acquire_pool(total_pool, &rx, &rw, &ms, err_buf, sizeof(err_buf))) {
-                hud_log(err_buf);
-                hud_log("[CLR] Hint: If you ran 'Test JIT26' earlier, it detached StikDebug. Tap 'Attach StikDebug' first.");
+                crash_trace_step(err_buf);
+                crash_trace_step("[CLR] Hint: If you ran 'Test JIT26' earlier, it detached StikDebug. Tap 'Attach StikDebug' first.");
                 atomic_store(&g_clr_busy, false);
                 return NULL;
             }
 
-            char msg[512];
+            crash_trace_set_txm_range(rx, rw, total_pool);
             snprintf(
                 msg,
                 sizeof(msg),
-                "[CLR] Acquired 64 MiB TXM pool in %.1f ms (rx=%p rw=%p; 56 MiB CLR / 8 MiB tramp)",
+                "[STEP 2] Acquired 64 MiB TXM pool in %.1f ms (rx=%p rw=%p; 56 MiB CLR / 8 MiB tramp)",
                 ms,
                 rx,
                 rw
             );
-            hud_log(msg);
+            crash_trace_step(msg);
 
             jit_txm_set_trampoline_region((uint8_t *)rx + clr_pool, (uint8_t *)rw + clr_pool, tramp_pool);
 
@@ -132,9 +140,14 @@ static void *boot_coreclr_worker(void *arg) {
             g_plugins_dir = [dotnetDir stringByAppendingPathComponent:@"plugins"];
 
             NSString *coreclrPath = [frameworksDir stringByAppendingPathComponent:@"libcoreclr.dylib"];
+            snprintf(msg, sizeof(msg), "[STEP 3a] frameworksDir=%s", frameworksDir.UTF8String);
+            crash_trace_step(msg);
+            snprintf(msg, sizeof(msg), "[STEP 3b] dotnetDir=%s", dotnetDir.UTF8String);
+            crash_trace_step(msg);
+
             if (![[NSFileManager defaultManager] fileExistsAtPath:coreclrPath]) {
                 snprintf(msg, sizeof(msg), "[CLR] Missing %s", coreclrPath.UTF8String);
-                hud_log(msg);
+                crash_trace_step(msg);
                 atomic_store(&g_clr_busy, false);
                 return NULL;
             }
@@ -142,34 +155,43 @@ static void *boot_coreclr_worker(void *arg) {
             NSString *probeDll = [dotnetDir stringByAppendingPathComponent:@"ManagedProbe.dll"];
             if (![[NSFileManager defaultManager] fileExistsAtPath:probeDll]) {
                 snprintf(msg, sizeof(msg), "[CLR] Missing %s", probeDll.UTF8String);
-                hud_log(msg);
+                crash_trace_step(msg);
                 atomic_store(&g_clr_busy, false);
                 return NULL;
             }
 
+            snprintf(msg, sizeof(msg), "[STEP 3c] dlopen(%s)...", coreclrPath.UTF8String);
+            crash_trace_step(msg);
+
             g_clr_lib = dlopen(coreclrPath.UTF8String, RTLD_NOW | RTLD_GLOBAL);
             if (!g_clr_lib) {
                 snprintf(msg, sizeof(msg), "[CLR] dlopen(libcoreclr.dylib) failed: %s", dlerror());
-                hud_log(msg);
+                crash_trace_step(msg);
                 atomic_store(&g_clr_busy, false);
                 return NULL;
             }
+
+            snprintf(msg, sizeof(msg), "[STEP 4] dlopen succeeded handle=%p", g_clr_lib);
+            crash_trace_step(msg);
 
             coreclr_txm_set_jit_pool_fn set_pool = (coreclr_txm_set_jit_pool_fn)dlsym(g_clr_lib, "coreclr_txm_set_jit_pool");
             coreclr_set_error_writer_fn set_err_writer = (coreclr_set_error_writer_fn)dlsym(g_clr_lib, "coreclr_set_error_writer");
             coreclr_initialize_fn clr_init = (coreclr_initialize_fn)dlsym(g_clr_lib, "coreclr_initialize");
             g_create_delegate = (coreclr_create_delegate_fn)dlsym(g_clr_lib, "coreclr_create_delegate");
 
+            snprintf(
+                msg,
+                sizeof(msg),
+                "[STEP 5] dlsym: set_pool=%p set_err=%p init=%p create_del=%p",
+                (void *)set_pool,
+                (void *)set_err_writer,
+                (void *)clr_init,
+                (void *)g_create_delegate
+            );
+            crash_trace_step(msg);
+
             if (!set_pool || !clr_init || !g_create_delegate) {
-                snprintf(
-                    msg,
-                    sizeof(msg),
-                    "[CLR] Missing CoreCLR symbol(s): set_pool=%p init=%p create_del=%p",
-                    (void *)set_pool,
-                    (void *)clr_init,
-                    (void *)g_create_delegate
-                );
-                hud_log(msg);
+                crash_trace_step("[CLR] Missing required CoreCLR symbol(s)!");
                 atomic_store(&g_clr_busy, false);
                 return NULL;
             }
@@ -183,14 +205,15 @@ static void *boot_coreclr_worker(void *arg) {
             setenv("DOTNET_EnableWriteXorExecute", "1", 1);
             setenv("DOTNET_GCHeapHardLimit", "0x100000000", 1);
             setenv("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "0", 1);
+            crash_trace_step("[STEP 6] TXM pool set, error writer set, env vars configured.");
 
             NSUInteger tpaCount = 0;
             NSString *tpaList = build_tpa_list(dotnetDir, &tpaCount);
             NSString *nativeSearchDirs = [NSString stringWithFormat:@"%@:%@", frameworksDir, dotnetDir];
             const char *exePath = bundle.executablePath.UTF8String ?: "tModLoaderProbe";
 
-            snprintf(msg, sizeof(msg), "[CLR] Initializing CoreCLR (TPA=%lu assemblies)...", (unsigned long)tpaCount);
-            hud_log(msg);
+            snprintf(msg, sizeof(msg), "[STEP 7] TPA=%lu assemblies, exePath=%s", (unsigned long)tpaCount, exePath);
+            crash_trace_step(msg);
 
             const char *keys[] = {
                 "TRUSTED_PLATFORM_ASSEMBLIES",
@@ -205,6 +228,7 @@ static void *boot_coreclr_worker(void *arg) {
                 "1"
             };
 
+            crash_trace_step("[STEP 8] Calling coreclr_initialize...");
             int hr = clr_init(
                 exePath,
                 "tModLoaderProbe",
@@ -214,18 +238,18 @@ static void *boot_coreclr_worker(void *arg) {
                 &g_host_handle,
                 &g_domain_id
             );
+            snprintf(msg, sizeof(msg), "[STEP 9] coreclr_initialize returned hr=0x%08x (domain=%u)", (unsigned)hr, g_domain_id);
+            crash_trace_step(msg);
+
             if (hr < 0) {
-                snprintf(msg, sizeof(msg), "[CLR] coreclr_initialize FAILED: hr=0x%08x", (unsigned)hr);
-                hud_log(msg);
                 atomic_store(&g_clr_busy, false);
                 return NULL;
             }
 
             g_clr_initialized = true;
-            snprintf(msg, sizeof(msg), "[CLR] coreclr_initialize PASS! domainId=%u", g_domain_id);
-            hud_log(msg);
         }
 
+        crash_trace_step("[STEP 10] Calling coreclr_create_delegate(RunCoreTests)...");
         void *del_ptr = NULL;
         int hr = g_create_delegate(
             g_host_handle,
@@ -236,18 +260,17 @@ static void *boot_coreclr_worker(void *arg) {
             &del_ptr
         );
         if (hr < 0 || !del_ptr) {
-            char msg[256];
             snprintf(msg, sizeof(msg), "[CLR] coreclr_create_delegate(RunCoreTests) failed: hr=0x%08x", (unsigned)hr);
-            hud_log(msg);
+            crash_trace_step(msg);
             atomic_store(&g_clr_busy, false);
             return NULL;
         }
 
+        crash_trace_step("[STEP 11] Invoking ManagedProbe.RunCoreTests...");
         managed_run_core_tests_fn run_tests = (managed_run_core_tests_fn)del_ptr;
-        int rc = run_tests((void *)&hud_log, g_plugins_dir.UTF8String);
-        char msg[128];
-        snprintf(msg, sizeof(msg), "[CLR] ManagedProbe.RunCoreTests returned %d", rc);
-        hud_log(msg);
+        int rc = run_tests((void *)&managed_trace_log, g_plugins_dir.UTF8String);
+        snprintf(msg, sizeof(msg), "[STEP 12] ManagedProbe.RunCoreTests returned %d", rc);
+        crash_trace_step(msg);
     }
 
     atomic_store(&g_clr_busy, false);
@@ -257,12 +280,14 @@ static void *boot_coreclr_worker(void *arg) {
 static void *test_monomod_worker(void *arg) {
     (void)arg;
     @autoreleasepool {
+        char msg[256];
         if (!g_clr_initialized || !g_create_delegate) {
             hud_log("[MonoMod] CoreCLR is not booted yet. Tap 'Boot CoreCLR' first.");
             atomic_store(&g_clr_busy, false);
             return NULL;
         }
 
+        crash_trace_step("[MonoMod STEP 1] Resolving RunMonoModTest delegate...");
         void *del_ptr = NULL;
         int hr = g_create_delegate(
             g_host_handle,
@@ -273,18 +298,17 @@ static void *test_monomod_worker(void *arg) {
             &del_ptr
         );
         if (hr < 0 || !del_ptr) {
-            char msg[256];
             snprintf(msg, sizeof(msg), "[MonoMod] coreclr_create_delegate(RunMonoModTest) failed: hr=0x%08x", (unsigned)hr);
-            hud_log(msg);
+            crash_trace_step(msg);
             atomic_store(&g_clr_busy, false);
             return NULL;
         }
 
+        crash_trace_step("[MonoMod STEP 2] Invoking ManagedProbe.RunMonoModTest...");
         managed_run_monomod_test_fn run_mm = (managed_run_monomod_test_fn)del_ptr;
-        int rc = run_mm((void *)&hud_log);
-        char msg[128];
-        snprintf(msg, sizeof(msg), "[MonoMod] ManagedProbe.RunMonoModTest returned %d", rc);
-        hud_log(msg);
+        int rc = run_mm((void *)&managed_trace_log);
+        snprintf(msg, sizeof(msg), "[MonoMod STEP 3] ManagedProbe.RunMonoModTest returned %d", rc);
+        crash_trace_step(msg);
     }
 
     atomic_store(&g_clr_busy, false);

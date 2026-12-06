@@ -3,6 +3,7 @@
 #include <FNA3D.h>
 
 #include "coreclr_host.h"
+#include "crash_trace.h"
 #include "hud_overlay.h"
 #include "jit_probe.h"
 
@@ -251,6 +252,14 @@ int main(int argc, char *argv[]) {
 
     open_first_available_gamepad();
     log_environment_report();
+
+    {
+        char os_ver_tmp[64];
+        char docs_tmp[512];
+        hud_get_ios_info(os_ver_tmp, sizeof(os_ver_tmp), docs_tmp, sizeof(docs_tmp));
+        crash_trace_init(docs_tmp);
+        crash_trace_install_handlers();
+    }
 
     bool running = true;
     Uint64 last_fps_tick = SDL_GetTicks();
