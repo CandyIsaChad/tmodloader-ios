@@ -13,7 +13,7 @@ RUNTIME_COMMIT="6d574553e558082e62acb45eec182efb57f44762"
 rm -rf "$RUNTIME_DIR" "$OUT_DIR" "$ARCHIVE_PATH"
 mkdir -p "$RUNTIME_DIR" "$OUT_DIR/native" "$OUT_DIR/include" "$OUT_DIR/managed"
 
-if [ "$BUILD_MODE" = "corelib_only" ]; then
+if [ "$BUILD_MODE" = "corelib_only" ] || [ "$BUILD_MODE" = "native_only" ]; then
     echo "==> Downloading existing coreclr-ios-arm64-txm.tar.gz from release coreclr-ios-txm..."
     gh release download coreclr-ios-txm --pattern coreclr-ios-arm64-txm.tar.gz --dir "$ROOT_DIR" --clobber
     tar -C "$ROOT_DIR" -xzf "$ARCHIVE_PATH"
@@ -37,6 +37,18 @@ if [ "$BUILD_MODE" = "corelib_only" ]; then
         cd "$RUNTIME_DIR"
         ./build.sh clr.corelib -os ios -arch arm64 -cross -c Release --dynamiccodecompiled true /p:FeatureInterpreter=false
     )
+elif [ "$BUILD_MODE" = "native_only" ]; then
+    echo "==> Building clr.native only for ios-arm64 (Release, dynamiccodecompiled=true)..."
+    (
+        cd "$RUNTIME_DIR"
+        ./build.sh clr.native -os ios -arch arm64 -cross -c Release --dynamiccodecompiled true -cmakeargs "-DFEATURE_INTERPRETER=0" /p:FeatureInterpreter=false
+    )
+
+    echo "==> Updating native CoreCLR artifacts in $OUT_DIR..."
+    cp "$RUNTIME_DIR/src/coreclr/hosts/inc/coreclrhost.h" "$OUT_DIR/include/"
+    if [ -d "$CORECLR_BIN_DIR" ]; then
+        find "$CORECLR_BIN_DIR" -maxdepth 2 \( -name "*.dylib" -o -name "*.a" \) -exec cp -P {} "$OUT_DIR/native/" \;
+    fi
 else
     echo "==> Building CoreCLR + RyuJIT + BCL for ios-arm64 (Release, dynamiccodecompiled=true)..."
     (
@@ -65,6 +77,16 @@ if [ -f "$CORECLR_BIN_DIR/IL/System.Private.CoreLib.dll" ]; then
     cp "$CORECLR_BIN_DIR/IL/System.Private.CoreLib.dll" "$OUT_DIR/managed/System.Private.CoreLib.dll"
 elif [ -f "$CORECLR_BIN_DIR/System.Private.CoreLib.dll" ]; then
     cp "$CORECLR_BIN_DIR/System.Private.CoreLib.dll" "$OUT_DIR/managed/System.Private.CoreLib.dll"
+fi
+
+if [ ! -f "$OUT_DIR/native/libcoreclr.dylib" ]; then
+    echo "ERROR: libcoreclr.dylib was not found under $OUT_DIR/native/" >&2
+    exit 1
+fi
+
+if ! nm -gU "$OUT_DIR/native/libcoreclr.dylib" | grep -q coreclr_txm_set_jit_pool; then
+    echo "ERROR: coreclr_txm_set_jit_pool export missing from libcoreclr.dylib" >&2
+    exit 1
 fi
 
 if [ ! -f "$OUT_DIR/managed/System.Private.CoreLib.dll" ]; then

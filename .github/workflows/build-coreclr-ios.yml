@@ -11,6 +11,7 @@ on:
         options:
           - full
           - corelib_only
+          - native_only
 
 permissions:
   contents: write
