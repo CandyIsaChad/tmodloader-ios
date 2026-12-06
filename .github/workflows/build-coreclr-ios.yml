@@ -1,0 +1,40 @@
+name: Build CoreCLR ios-arm64 TXM
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-coreclr-ios-txm:
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: brew install cmake ninja pkg-config icu4c
+
+      - name: Build patched CoreCLR + RyuJIT + BCL for ios-arm64
+        run: bash scripts/build-coreclr-ios.sh
+
+      - name: Upload CoreCLR TXM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: coreclr-ios-arm64-txm
+          path: coreclr-ios-arm64-txm.tar.gz
+          retention-days: 30
+
+      - name: Publish to GitHub Release (coreclr-ios-txm)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view coreclr-ios-txm >/dev/null 2>&1; then
+            gh release create coreclr-ios-txm \
+              --title "CoreCLR ios-arm64 TXM JIT Runtime" \
+              --notes "Custom CoreCLR + RyuJIT build for ios-arm64 with StikDebug TXM split-W^X double-mapping."
+          fi
+          gh release upload coreclr-ios-txm coreclr-ios-arm64-txm.tar.gz --clobber

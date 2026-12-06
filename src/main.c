@@ -325,7 +325,7 @@ int main(int argc, char *argv[]) {
                 1.0f,
                 0
             );
-            FNA3D_SwapBuffers(g_device, NULL, NULL, NULL);
+            FNA3D_SwapBuffers(g_device, NULL, NULL, g_window);
         }
 
         frames++;

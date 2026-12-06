@@ -1,4 +1,6 @@
 deps-ios/
+coreclr-ios-arm64-txm/
+coreclr-ios-arm64-txm.tar.gz
 build/
 *.xcodeproj/
 *.ipa
