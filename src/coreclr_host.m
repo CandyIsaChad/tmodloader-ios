@@ -69,25 +69,32 @@ static bool spawn_8mb_thread(void *(*fn)(void *)) {
     return rc == 0;
 }
 
-static NSString *build_tpa_list(NSString *dotnetDir, NSUInteger *outCount) {
+static NSString *build_tpa_list(NSString *frameworksDir, NSString *dotnetDir, NSUInteger *outCount) {
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSError *err = nil;
-    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:dotnetDir error:&err];
-    if (!entries) {
-        if (outCount) *outCount = 0;
-        return @"";
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+
+    NSString *fwCoreLib = [frameworksDir stringByAppendingPathComponent:@"System.Private.CoreLib.dll"];
+    BOOL hasFwCoreLib = [fm fileExistsAtPath:fwCoreLib];
+    if (hasFwCoreLib) {
+        [paths addObject:fwCoreLib];
     }
 
-    NSArray<NSString *> *sorted = [entries sortedArrayUsingSelector:@selector(compare:)];
-    NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:sorted.count];
-    for (NSString *name in sorted) {
-        if (![name.lowercaseString hasSuffix:@".dll"]) {
-            continue;
-        }
-        NSString *full = [dotnetDir stringByAppendingPathComponent:name];
-        BOOL isDir = NO;
-        if ([fm fileExistsAtPath:full isDirectory:&isDir] && !isDir) {
-            [paths addObject:full];
+    NSError *err = nil;
+    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:dotnetDir error:&err];
+    if (entries) {
+        NSArray<NSString *> *sorted = [entries sortedArrayUsingSelector:@selector(compare:)];
+        for (NSString *name in sorted) {
+            if (![name.lowercaseString hasSuffix:@".dll"]) {
+                continue;
+            }
+            if (hasFwCoreLib && [name caseInsensitiveCompare:@"System.Private.CoreLib.dll"] == NSOrderedSame) {
+                continue;
+            }
+            NSString *full = [dotnetDir stringByAppendingPathComponent:name];
+            BOOL isDir = NO;
+            if ([fm fileExistsAtPath:full isDirectory:&isDir] && !isDir) {
+                [paths addObject:full];
+            }
         }
     }
     if (outCount) *outCount = paths.count;
@@ -208,7 +215,7 @@ static void *boot_coreclr_worker(void *arg) {
             crash_trace_step("[STEP 6] TXM pool set, error writer set, env vars configured.");
 
             NSUInteger tpaCount = 0;
-            NSString *tpaList = build_tpa_list(dotnetDir, &tpaCount);
+            NSString *tpaList = build_tpa_list(frameworksDir, dotnetDir, &tpaCount);
             NSString *nativeSearchDirs = [NSString stringWithFormat:@"%@:%@", frameworksDir, dotnetDir];
             const char *exePath = bundle.executablePath.UTF8String ?: "tModLoaderProbe";
 

@@ -97,6 +97,7 @@ jobs:
 
           cp deps-ios/coreclr-ios-arm64-txm/managed/*.dll "$APP_DIR/dotnet/"
           cp -n build/managed-probe/*.dll "$APP_DIR/dotnet/" || true
+          mv "$APP_DIR/dotnet/System.Private.CoreLib.dll" "$APP_DIR/Frameworks/System.Private.CoreLib.dll"
           cp build/dynamic-plugin/DynamicPlugin.dll "$APP_DIR/dotnet/plugins/"
 
           echo "==> Signing Frameworks and App Bundle:"
