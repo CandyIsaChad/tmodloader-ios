@@ -212,6 +212,7 @@ static void *boot_coreclr_worker(void *arg) {
             setenv("DOTNET_EnableWriteXorExecute", "1", 1);
             setenv("DOTNET_GCHeapHardLimit", "0x100000000", 1);
             setenv("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "0", 1);
+            setenv("DOTNET_ReadyToRun", "0", 1);
             crash_trace_step("[STEP 6] TXM pool set, error writer set, env vars configured.");
 
             NSUInteger tpaCount = 0;
