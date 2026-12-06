@@ -2,6 +2,15 @@ name: Build CoreCLR ios-arm64 TXM
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Build mode
+        required: true
+        default: full
+        type: choice
+        options:
+          - full
+          - corelib_only
 
 permissions:
   contents: write
@@ -19,6 +28,9 @@ jobs:
         run: brew install cmake ninja pkg-config icu4c
 
       - name: Build patched CoreCLR + RyuJIT + BCL for ios-arm64
+        env:
+          BUILD_MODE: ${{ inputs.mode || 'full' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash scripts/build-coreclr-ios.sh
 
       - name: Upload CoreCLR TXM artifact
