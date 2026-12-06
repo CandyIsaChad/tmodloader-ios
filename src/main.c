@@ -178,7 +178,6 @@ int main(int argc, char *argv[]) {
 
     SDL_SetHint("FNA3D_FORCE_DRIVER", "SDL");
     SDL_SetHint(SDL_HINT_GPU_DRIVER, "metal");
-    SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0");
 
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_EVENTS)) {
         fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
