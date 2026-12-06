@@ -24,7 +24,7 @@ python3 "$ROOT_DIR/scripts/patch-coreclr-txm.py" "$RUNTIME_DIR"
 echo "==> Building CoreCLR + RyuJIT + BCL for ios-arm64 (Release, dynamiccodecompiled=true)..."
 (
     cd "$RUNTIME_DIR"
-    ./build.sh clr.runtime+clr.corelib+libs -os ios -arch arm64 -cross -c Release --dynamiccodecompiled true
+    ./build.sh clr.runtime+clr.corelib+libs -os ios -arch arm64 -cross -c Release --dynamiccodecompiled true -cmakeargs "-DFEATURE_INTERPRETER=0" /p:FeatureInterpreter=false
 )
 
 echo "==> Collecting artifacts into $OUT_DIR..."

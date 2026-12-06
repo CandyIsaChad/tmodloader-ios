@@ -388,6 +388,20 @@ def patch_exports(root: pathlib.Path) -> None:
     )
 
 
+def patch_feature_defines(root: pathlib.Path) -> None:
+    p = root / "src/coreclr/clr.featuredefines.props"
+    replace_exact(
+        p,
+        """    <PropertyGroup Condition="'$(TargetsMacCatalyst)' == 'true' OR '$(TargetsiOS)' == 'true' OR '$(TargetstvOS)' == 'true'">
+        <FeatureInterpreter>true</FeatureInterpreter>
+    </PropertyGroup>""",
+        """    <PropertyGroup Condition="('$(TargetsMacCatalyst)' == 'true' OR '$(TargetsiOS)' == 'true' OR '$(TargetstvOS)' == 'true') AND '$(FeatureDynamicCodeCompiled)' != 'true'">
+        <FeatureInterpreter>true</FeatureInterpreter>
+    </PropertyGroup>""",
+        "gate FeatureInterpreter on non-JIT iOS/tvOS/Catalyst",
+    )
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print(f"Usage: {sys.argv[0]} <dotnet-runtime-root>", file=sys.stderr)
@@ -397,6 +411,7 @@ def main() -> int:
     patch_execmem_allocator(root)
     patch_double_mapping(root)
     patch_exports(root)
+    patch_feature_defines(root)
     print("All CoreCLR TXM patches applied successfully.")
     return 0
 
