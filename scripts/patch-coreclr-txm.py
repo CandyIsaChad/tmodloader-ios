@@ -16,6 +16,34 @@ def replace_exact(path: pathlib.Path, old: str, new: str, label: str) -> None:
     print(f"Patched {path.name}: {label}")
 
 
+def patch_executable_allocator_header(root: pathlib.Path) -> None:
+    p = root / "src/coreclr/inc/executableallocator.h"
+    replace_exact(
+        p,
+        """#if defined(HOST_APPLE) && defined(HOST_ARM64) && !defined(DACCESS_COMPILE)
+        if (m_addressRX != NULL)
+        {
+            VMToOSInterface::JitWriteProtect(false);
+        }""",
+        """#if defined(HOST_OSX) && defined(HOST_ARM64) && !defined(DACCESS_COMPILE)
+        if (m_addressRX != NULL)
+        {
+            VMToOSInterface::JitWriteProtect(false);
+        }""",
+        "ExecutableWriterHolder::Unmap HOST_OSX guard",
+    )
+    replace_exact(
+        p,
+        """#if defined(HOST_APPLE) && defined(HOST_ARM64)
+        m_addressRW = addressRX;
+        VMToOSInterface::JitWriteProtect(true);""",
+        """#if defined(HOST_OSX) && defined(HOST_ARM64)
+        m_addressRW = addressRX;
+        VMToOSInterface::JitWriteProtect(true);""",
+        "ExecutableWriterHolder ctor HOST_OSX guard",
+    )
+
+
 def patch_executable_allocator(root: pathlib.Path) -> None:
     p = root / "src/coreclr/utilcode/executableallocator.cpp"
     replace_exact(
@@ -407,6 +435,7 @@ def main() -> int:
         print(f"Usage: {sys.argv[0]} <dotnet-runtime-root>", file=sys.stderr)
         return 1
     root = pathlib.Path(sys.argv[1]).resolve()
+    patch_executable_allocator_header(root)
     patch_executable_allocator(root)
     patch_execmem_allocator(root)
     patch_double_mapping(root)
