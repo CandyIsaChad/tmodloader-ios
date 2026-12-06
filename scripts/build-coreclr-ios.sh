@@ -24,7 +24,7 @@ python3 "$ROOT_DIR/scripts/patch-coreclr-txm.py" "$RUNTIME_DIR"
 echo "==> Building CoreCLR + RyuJIT + BCL for ios-arm64 (Release, dynamiccodecompiled=true)..."
 (
     cd "$RUNTIME_DIR"
-    ./build.sh clr.runtime+clr.corelib+libs -os ios -arch arm64 -cross -c Release --dynamiccodecompiled true -cmakeargs "-DFEATURE_INTERPRETER=0" /p:FeatureInterpreter=false
+    ./build.sh clr.native+clr.corelib+libs -os ios -arch arm64 -cross -c Release --dynamiccodecompiled true -cmakeargs "-DFEATURE_INTERPRETER=0" /p:FeatureInterpreter=false
 )
 
 echo "==> Collecting artifacts into $OUT_DIR..."
@@ -38,7 +38,7 @@ if [ -d "$CORECLR_BIN_DIR" ]; then
     fi
 fi
 
-find "$RUNTIME_DIR/artifacts/bin/native" -maxdepth 3 \( -name "libSystem.*.dylib" -o -name "libSystem.*.a" \) -exec cp -P {} "$OUT_DIR/native/" \; 2>/dev/null || true
+find "$RUNTIME_DIR/artifacts/bin/native" -maxdepth 4 \( -name "libSystem.*.dylib" -o -name "libSystem.*.a" -o -name "libbrotli*.a" -o -name "libz*.a" \) ! -name "*.Aot.a" -exec cp -P {} "$OUT_DIR/native/" \; 2>/dev/null || true
 
 while IFS= read -r dll; do
     base="$(basename "$dll")"
