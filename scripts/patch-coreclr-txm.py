@@ -72,6 +72,107 @@ def patch_executable_allocator(root: pathlib.Path) -> None:
 }""",
         "IsDoubleMappingEnabled",
     )
+    replace_exact(
+        p,
+        """void* ExecutableAllocator::MapRW(void* pRX, size_t size, CacheableMapping cacheMapping)
+{
+    LIMITED_METHOD_CONTRACT;
+
+    if (!IsDoubleMappingEnabled())
+    {
+        return pRX;
+    }
+
+#ifdef LOG_EXECUTABLE_ALLOCATOR_STATISTICS
+    StopWatch swAll(&g_mapTimeWithLockSum);
+#endif""",
+        """void* ExecutableAllocator::MapRW(void* pRX, size_t size, CacheableMapping cacheMapping)
+{
+    LIMITED_METHOD_CONTRACT;
+
+    if (!IsDoubleMappingEnabled())
+    {
+        return pRX;
+    }
+
+#if defined(HOST_IOS) || defined(TARGET_IOS)
+    (void)cacheMapping;
+    void* pRW = VMToOSInterface::GetRWMapping(m_doubleMemoryMapperHandle, pRX, 0, size);
+    if (pRW == NULL)
+    {
+        g_fatalErrorHandler(COR_E_EXECUTIONENGINE, W("The RX block to map as RW was not found"));
+    }
+    return pRW;
+#else
+#ifdef LOG_EXECUTABLE_ALLOCATOR_STATISTICS
+    StopWatch swAll(&g_mapTimeWithLockSum);
+#endif""",
+        "MapRW start",
+    )
+    replace_exact(
+        p,
+        """    // The executable memory block was not found, so we cannot provide the writeable mapping.
+    g_fatalErrorHandler(COR_E_EXECUTIONENGINE, W("The RX block to map as RW was not found"));
+    return NULL;
+}""",
+        """    // The executable memory block was not found, so we cannot provide the writeable mapping.
+    g_fatalErrorHandler(COR_E_EXECUTIONENGINE, W("The RX block to map as RW was not found"));
+    return NULL;
+#endif // HOST_IOS || TARGET_IOS
+}""",
+        "MapRW end",
+    )
+    replace_exact(
+        p,
+        """void ExecutableAllocator::UnmapRW(void* pRW) noexcept
+{
+    LIMITED_METHOD_CONTRACT;
+
+#ifdef LOG_EXECUTABLE_ALLOCATOR_STATISTICS
+    StopWatch swAll(&g_unmapTimeWithLockSum);
+#endif
+
+    if (!IsDoubleMappingEnabled())
+    {
+        return;
+    }
+
+    CRITSEC_Holder csh = ClrTakeCriticalSection(m_CriticalSection);""",
+        """void ExecutableAllocator::UnmapRW(void* pRW) noexcept
+{
+    LIMITED_METHOD_CONTRACT;
+
+#ifdef LOG_EXECUTABLE_ALLOCATOR_STATISTICS
+    StopWatch swAll(&g_unmapTimeWithLockSum);
+#endif
+
+    if (!IsDoubleMappingEnabled())
+    {
+        return;
+    }
+
+#if defined(HOST_IOS) || defined(TARGET_IOS)
+    (void)pRW;
+    return;
+#else
+    CRITSEC_Holder csh = ClrTakeCriticalSection(m_CriticalSection);""",
+        "UnmapRW start",
+    )
+    replace_exact(
+        p,
+        """    if (unmapAddress && !VMToOSInterface::ReleaseRWMapping(unmapAddress, unmapSize))
+    {
+        g_fatalErrorHandler(COR_E_EXECUTIONENGINE, W("Releasing the RW mapping failed"));
+    }
+}""",
+        """    if (unmapAddress && !VMToOSInterface::ReleaseRWMapping(unmapAddress, unmapSize))
+    {
+        g_fatalErrorHandler(COR_E_EXECUTIONENGINE, W("Releasing the RW mapping failed"));
+    }
+#endif // HOST_IOS || TARGET_IOS
+}""",
+        "UnmapRW end",
+    )
 
 
 def patch_execmem_allocator(root: pathlib.Path) -> None:
