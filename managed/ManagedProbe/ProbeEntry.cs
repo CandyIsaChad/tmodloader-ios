@@ -104,33 +104,111 @@ public static class ProbeEntry
         }
     }
 
-    public static int RunMonoModTest(IntPtr logFnPtr)
+    public static unsafe int RunMonoModTest(IntPtr logFnPtr)
     {
         InitLogger(logFnPtr);
         try
         {
             Log("------------------------------------------------------------");
-            int before = TargetAdd(20, 22);
-            Log($"[MonoMod] TargetAdd(20, 22) before Hook = {before}");
+            IosTxmMonoMod.EnsureInitialized(Log);
 
-            MethodInfo target = typeof(ProbeEntry).GetMethod(
+            // 1. Managed Hook (Detour + orig clone + Undo)
+            int beforeAdd = TargetAdd(20, 22);
+            Log($"[MonoMod] TargetAdd(20, 22) before Hook = {beforeAdd}");
+
+            MethodInfo targetAdd = typeof(ProbeEntry).GetMethod(
                 nameof(TargetAdd),
                 BindingFlags.Static | BindingFlags.NonPublic
             ) ?? throw new MissingMethodException(nameof(ProbeEntry), nameof(TargetAdd));
 
             Func<Func<int, int, int>, int, int, int> detour = HookAdd;
-            using var hook = new Hook(target, detour);
+            using var hook = new Hook(targetAdd, detour);
 
-            int during = TargetAdd(20, 22);
-            Log($"[MonoMod] TargetAdd(20, 22) during Hook = {during}");
+            int duringAdd = TargetAdd(20, 22);
+            Log($"[MonoMod] TargetAdd(20, 22) during Hook = {duringAdd}");
 
             hook.Undo();
-            int after = TargetAdd(20, 22);
-            Log($"[MonoMod] TargetAdd(20, 22) after Undo = {after}");
+            int afterAdd = TargetAdd(20, 22);
+            Log($"[MonoMod] TargetAdd(20, 22) after Undo = {afterAdd}");
 
-            if (before == 42 && during == 1042 && after == 42)
+            // 2. ILHook (Mono.Cecil IL manipulation + Undo)
+            int beforeMul = TargetMul(6, 7);
+            Log($"[MonoMod] TargetMul(6, 7) before ILHook = {beforeMul}");
+
+            MethodInfo targetMul = typeof(ProbeEntry).GetMethod(
+                nameof(TargetMul),
+                BindingFlags.Static | BindingFlags.NonPublic
+            ) ?? throw new MissingMethodException(nameof(ProbeEntry), nameof(TargetMul));
+
+            using var ilHook = new ILHook(targetMul, il =>
             {
-                Log("[MonoMod] PASS: MonoMod.RuntimeDetour Hook worked natively on iOS TXM!");
+                var c = new MonoMod.Cil.ILCursor(il);
+                if (!c.TryGotoNext(MonoMod.Cil.MoveType.Before, i => MonoMod.Cil.ILPatternMatchingExt.MatchRet(i)))
+                {
+                    throw new InvalidOperationException("Failed to locate ret instruction in TargetMul IL");
+                }
+                c.Emit(Mono.Cecil.Cil.OpCodes.Ldc_I4, 500);
+                c.Emit(Mono.Cecil.Cil.OpCodes.Add);
+            });
+
+            int duringMul = TargetMul(6, 7);
+            Log($"[MonoMod] TargetMul(6, 7) during ILHook = {duringMul}");
+
+            ilHook.Undo();
+            int afterMul = TargetMul(6, 7);
+            Log($"[MonoMod] TargetMul(6, 7) after Undo = {afterMul}");
+
+            // 3. NativeDetour + AltEntry trampoline in 8 MiB TXM reserve
+            int beforeSub = TargetSub(50, 8);
+            Log($"[MonoMod] TargetSub(50, 8) before NativeDetour = {beforeSub}");
+
+            MethodInfo targetSub = typeof(ProbeEntry).GetMethod(
+                nameof(TargetSub),
+                BindingFlags.Static | BindingFlags.NonPublic
+            ) ?? throw new MissingMethodException(nameof(ProbeEntry), nameof(TargetSub));
+
+            MethodInfo nativeSubRepl = typeof(ProbeEntry).GetMethod(
+                nameof(NativeSubReplacement),
+                BindingFlags.Static | BindingFlags.NonPublic
+            ) ?? throw new MissingMethodException(nameof(ProbeEntry), nameof(NativeSubReplacement));
+
+            var triple = MonoMod.Core.Platforms.PlatformTriple.Current;
+            triple.Compile(targetSub);
+            triple.Compile(nativeSubRepl);
+            IntPtr fromAddr = triple.GetNativeMethodBody(targetSub);
+            IntPtr toAddr = triple.GetNativeMethodBody(nativeSubRepl);
+            Log($"[MonoMod] NativeDetour addresses: from=0x{(ulong)fromAddr:X} to=0x{(ulong)toAddr:X}");
+
+            var nativeDetour = triple.CreateNativeDetour(fromAddr, toAddr);
+            int duringSub;
+            int altSub = 0;
+            bool hasAlt = nativeDetour.HasAltEntry;
+            try
+            {
+                Log($"[MonoMod] NativeDetour HasAltEntry={hasAlt} AltEntry=0x{(ulong)nativeDetour.AltEntry:X}");
+                duringSub = TargetSub(50, 8);
+                Log($"[MonoMod] TargetSub(50, 8) during NativeDetour = {duringSub}");
+
+                if (hasAlt && nativeDetour.AltEntry != IntPtr.Zero)
+                {
+                    altSub = ((delegate*<int, int, int>)nativeDetour.AltEntry)(50, 8);
+                    Log($"[MonoMod] AltEntry(50, 8) trampoline = {altSub}");
+                }
+            }
+            finally
+            {
+                nativeDetour.Simple.Dispose();
+                nativeDetour.AltHandle?.Dispose();
+            }
+
+            int afterSub = TargetSub(50, 8);
+            Log($"[MonoMod] TargetSub(50, 8) after Undo = {afterSub}");
+
+            if (beforeAdd == 42 && duringAdd == 1042 && afterAdd == 42 &&
+                beforeMul == 42 && duringMul == 542 && afterMul == 42 &&
+                beforeSub == 42 && duringSub == 2042 && hasAlt && altSub == 42 && afterSub == 42)
+            {
+                Log("[MonoMod] PASS: Hook + ILHook + NativeDetour AltEntry all worked natively on iOS TXM!");
                 return 0;
             }
 
@@ -145,10 +223,23 @@ public static class ProbeEntry
         }
     }
 
-    [MethodImpl(MethodImplOptions.NoInlining)]
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
     private static int TargetAdd(int a, int b) => a + b;
 
     private static int HookAdd(Func<int, int, int> orig, int a, int b) => orig(a, b) + 1000;
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
+    private static int TargetMul(int a, int b) => a * b;
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
+    private static int TargetSub(int a, int b)
+    {
+        int diff = a - b;
+        return diff;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
+    private static int NativeSubReplacement(int a, int b) => (a - b) + 2000;
 
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static int CountPrimes(int limit)

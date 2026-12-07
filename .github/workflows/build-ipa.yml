@@ -100,6 +100,9 @@ jobs:
           mv "$APP_DIR/dotnet/System.Private.CoreLib.dll" "$APP_DIR/Frameworks/System.Private.CoreLib.dll"
           cp build/dynamic-plugin/DynamicPlugin.dll "$APP_DIR/dotnet/plugins/"
 
+          echo "==> Checking exported tml_txm symbols in host executable:"
+          nm -gU "$APP_DIR/tModLoaderProbe" | grep tml_
+
           echo "==> Signing Frameworks and App Bundle:"
           codesign --force --sign - --timestamp=none "$APP_DIR/Frameworks/"*.dylib
           codesign --force --sign - --timestamp=none "$APP_DIR"

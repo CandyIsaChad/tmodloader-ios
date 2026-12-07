@@ -425,6 +425,15 @@ void jit_txm_set_trampoline_region(void *rx, void *rw, size_t size) {
 }
 
 __attribute__((visibility("default")))
+void tml_txm_get_pool_info(void **out_rx, void **out_rw, size_t *out_size) {
+    pthread_mutex_lock(&g_txm_mutex);
+    if (out_rx) *out_rx = g_pool_rx;
+    if (out_rw) *out_rw = g_pool_rw;
+    if (out_size) *out_size = g_pool_size;
+    pthread_mutex_unlock(&g_txm_mutex);
+}
+
+__attribute__((visibility("default")))
 bool tml_txm_alloc_trampoline(size_t size, void **out_rx, void **out_rw) {
     if (size == 0) {
         return false;
@@ -440,6 +449,133 @@ bool tml_txm_alloc_trampoline(size_t size, void **out_rx, void **out_rw) {
     g_tramp_offset += aligned;
     pthread_mutex_unlock(&g_txm_mutex);
     return true;
+}
+
+__attribute__((visibility("default")))
+bool tml_txm_patch_data(void *target, const void *data, size_t len, bool is_exec, void *backup) {
+    if (!target || !data) {
+        return false;
+    }
+    if (len == 0) {
+        return true;
+    }
+
+    if (backup != NULL) {
+        memcpy(backup, target, len);
+    }
+
+    pthread_mutex_lock(&g_txm_mutex);
+    void *rx_base = g_pool_rx;
+    void *rw_base = g_pool_rw;
+    size_t pool_size = g_pool_size;
+    pthread_mutex_unlock(&g_txm_mutex);
+
+    if (rx_base != NULL &&
+        (uintptr_t)target >= (uintptr_t)rx_base &&
+        len <= pool_size &&
+        (uintptr_t)target - (uintptr_t)rx_base <= pool_size - len) {
+        uint8_t *rw = (uint8_t *)rw_base + ((const uint8_t *)target - (const uint8_t *)rx_base);
+        memcpy(rw, data, len);
+        sys_icache_invalidate(target, len);
+        return true;
+    }
+
+    vm_address_t r_addr = (vm_address_t)target;
+    vm_size_t r_size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t obj = MACH_PORT_NULL;
+    kern_return_t kr = vm_region_64(
+        mach_task_self(),
+        &r_addr,
+        &r_size,
+        VM_REGION_BASIC_INFO_64,
+        (vm_region_info_t)&info,
+        &count,
+        &obj
+    );
+    if (obj != MACH_PORT_NULL) {
+        mach_port_deallocate(mach_task_self(), obj);
+    }
+    if (kr != KERN_SUCCESS || r_addr > (vm_address_t)target) {
+        return false;
+    }
+
+    if ((info.protection & VM_PROT_WRITE) == 0) {
+        long ps = sysconf(_SC_PAGESIZE);
+        size_t page_size = (ps > 0) ? (size_t)ps : 16384u;
+        uintptr_t start = (uintptr_t)target;
+        uintptr_t page_start = start & ~(page_size - 1u);
+        uintptr_t page_end = (start + len + page_size - 1u) & ~(page_size - 1u);
+        kern_return_t pkr = vm_protect(
+            mach_task_self(),
+            (vm_address_t)page_start,
+            (vm_size_t)(page_end - page_start),
+            FALSE,
+            info.protection | VM_PROT_WRITE
+        );
+        if (pkr != KERN_SUCCESS) {
+            return false;
+        }
+    }
+
+    memcpy(target, data, len);
+    if (is_exec) {
+        sys_icache_invalidate(target, len);
+    }
+    return true;
+}
+
+__attribute__((visibility("default")))
+size_t tml_vm_readable_size(const void *start, size_t guess) {
+    if (!start || guess == 0) {
+        return 0;
+    }
+
+    pthread_mutex_lock(&g_txm_mutex);
+    void *rx_base = g_pool_rx;
+    size_t pool_size = g_pool_size;
+    pthread_mutex_unlock(&g_txm_mutex);
+
+    if (rx_base != NULL &&
+        (uintptr_t)start >= (uintptr_t)rx_base &&
+        (uintptr_t)start < (uintptr_t)rx_base + pool_size) {
+        size_t avail = ((uintptr_t)rx_base + pool_size) - (uintptr_t)start;
+        return (avail < guess) ? avail : guess;
+    }
+
+    size_t known = 0;
+    while (known < guess) {
+        vm_address_t addr = (vm_address_t)((uintptr_t)start + known);
+        vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = vm_region_64(
+            mach_task_self(),
+            &addr,
+            &size,
+            VM_REGION_BASIC_INFO_64,
+            (vm_region_info_t)&info,
+            &count,
+            &obj
+        );
+        if (obj != MACH_PORT_NULL) {
+            mach_port_deallocate(mach_task_self(), obj);
+        }
+        if (kr != KERN_SUCCESS ||
+            addr > (vm_address_t)((uintptr_t)start + known) ||
+            (info.protection & VM_PROT_READ) == 0) {
+            break;
+        }
+        size_t chunk = (size_t)((addr + size) - (vm_address_t)((uintptr_t)start + known));
+        if (chunk == 0) {
+            break;
+        }
+        known += chunk;
+    }
+
+    return (known > guess) ? guess : known;
 }
 
 __attribute__((visibility("default")))

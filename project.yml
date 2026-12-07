@@ -35,6 +35,12 @@ targets:
           - "-lFNA3D"
           - "-lmojoshader"
           - "-lSDL3"
+          - "-Wl,-export_dynamic"
+          - "-Wl,-u,_tml_txm_get_pool_info"
+          - "-Wl,-u,_tml_txm_alloc_trampoline"
+          - "-Wl,-u,_tml_txm_patch_data"
+          - "-Wl,-u,_tml_vm_readable_size"
+          - "-Wl,-u,_tml_txm_flush_icache"
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
           - "@executable_path/Frameworks"
