@@ -814,7 +814,7 @@ internal sealed partial class SteamManager
         string label = $"Mod: {title}";
         CdnServerPool serverPool = await CreateHealthyCdnServerPoolAsync(TmlAppId, label, ct).ConfigureAwait(false);
 
-        using var cdnClient = new SteamKit2.CDN.Client(_steamClient);
+        using var cdnClient = new SteamKit2.CDN.Client(_steamClient!);
         DepotManifest manifest = await DownloadManifestWithRetryAsync(
             cdnClient,
             serverPool,
@@ -935,7 +935,7 @@ internal sealed partial class SteamManager
         _log($"[{label}] Using {serverPool.ActiveCount}/{serverPool.TotalCount} CDN servers (primary: {serverPool.PrimaryHost}). Downloading manifest {manifestId}...");
         ReportProgress(0.02, $"{label}: Downloading manifest...", 0, 0, 0, 0, 0);
 
-        using var cdnClient = new SteamKit2.CDN.Client(_steamClient);
+        using var cdnClient = new SteamKit2.CDN.Client(_steamClient!);
         DepotManifest manifest = await DownloadManifestWithRetryAsync(
             cdnClient,
             serverPool,
