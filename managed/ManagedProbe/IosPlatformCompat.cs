@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -30,6 +31,7 @@ public static class IosPlatformCompat
             modifiers: null);
 
     private static readonly Dictionary<string, PropertyInfo?> s_processInfoProps = BuildProcessInfoPropertyMap();
+    private static readonly ConcurrentDictionary<(Type TargetType, MethodInfo BaseMethod), MethodInfo> s_virtualOverrideCache = new();
     private static bool s_applied;
 
     public static void EnsureApplied(Action<string> log)
@@ -48,6 +50,11 @@ public static class IosPlatformCompat
 
             InstallProcessManagerIlHooks(log);
             InstallProcessPropertyHooks(log);
+            InstallHook(
+                typeof(Delegate).GetMethod("GetMethodImpl", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, Type.EmptyTypes, null),
+                HookGetMethodImpl,
+                "Delegate.GetMethodImpl",
+                log);
 
             s_applied = true;
         }
@@ -55,6 +62,7 @@ public static class IosPlatformCompat
         // Verify outside the JIT compilation frame of EnsureApplied so short Process getters
         // (which RyuJIT inlines on first tiering) hit the freshly patched methods cleanly.
         VerifyProcessHooks(log);
+        VerifyDelegateVirtualOverrideFix(log);
     }
 
     public static object CreateFakeProcessInfo(int pid)
@@ -296,4 +304,135 @@ public static class IosPlatformCompat
 
     private static long HookEstimatedMemoryBytes(Func<Process, long> orig, Process self)
         => GetEstimatedMemoryBytes();
+
+    // .NET 12's COMDelegate::BindToMethod stores the base MethodDesc* in _extraData even when
+    // virtualizing methodPtr for closed delegates, so Delegate.Method returns the base MethodInfo.
+    private static MethodInfo HookGetMethodImpl(Func<Delegate, MethodInfo> orig, Delegate self)
+    {
+        MethodInfo result = orig(self);
+        if (result == null || !result.IsVirtual || result.IsStatic || result.DeclaringType == null)
+        {
+            return result!;
+        }
+
+        object? target = self.Target;
+        if (target == null)
+        {
+            return result;
+        }
+
+        Type targetType = target.GetType();
+        if (result.DeclaringType == targetType)
+        {
+            return result;
+        }
+
+        return ResolveVirtualOverride(targetType, result);
+    }
+
+    private static MethodInfo ResolveVirtualOverride(Type targetType, MethodInfo method)
+    {
+        return s_virtualOverrideCache.GetOrAdd((targetType, method), static key =>
+        {
+            (Type tType, MethodInfo baseMethod) = key;
+            Type? declaringType = baseMethod.DeclaringType;
+            if (declaringType == null)
+            {
+                return baseMethod;
+            }
+
+            if (declaringType.IsInterface)
+            {
+                if (!declaringType.IsAssignableFrom(tType))
+                {
+                    return baseMethod;
+                }
+
+                InterfaceMapping map = tType.GetInterfaceMap(declaringType);
+                for (int i = 0; i < map.InterfaceMethods.Length; i++)
+                {
+                    MethodInfo ifaceMethod = map.InterfaceMethods[i];
+                    if (ifaceMethod == baseMethod ||
+                        (ifaceMethod.Module == baseMethod.Module && ifaceMethod.MetadataToken == baseMethod.MetadataToken))
+                    {
+                        return map.TargetMethods[i];
+                    }
+                }
+                return baseMethod;
+            }
+
+            MethodInfo rootDef = baseMethod.GetBaseDefinition();
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            foreach (MethodInfo candidate in tType.GetMethods(flags))
+            {
+                if (!candidate.IsVirtual || !string.Equals(candidate.Name, rootDef.Name, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (baseMethod.IsGenericMethod)
+                {
+                    if (!candidate.IsGenericMethodDefinition)
+                    {
+                        continue;
+                    }
+                    MethodInfo candBase = candidate.GetBaseDefinition();
+                    if (candBase == rootDef ||
+                        (candBase.Module == rootDef.Module && candBase.MetadataToken == rootDef.MetadataToken))
+                    {
+                        try
+                        {
+                            return candidate.MakeGenericMethod(baseMethod.GetGenericArguments());
+                        }
+                        catch
+                        {
+                            // Continue searching if arity/constraints do not match.
+                        }
+                    }
+                }
+                else
+                {
+                    if (candidate.IsGenericMethodDefinition)
+                    {
+                        continue;
+                    }
+                    MethodInfo candBase = candidate.GetBaseDefinition();
+                    if (candBase == rootDef ||
+                        (candBase.Module == rootDef.Module && candBase.MetadataToken == rootDef.MetadataToken))
+                    {
+                        return candidate;
+                    }
+                }
+            }
+
+            return baseMethod;
+        });
+    }
+
+    private class VirtualBaseProbe
+    {
+        public virtual void Ping() { }
+    }
+
+    private sealed class VirtualDerivedProbe : VirtualBaseProbe
+    {
+        public override void Ping() { }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void VerifyDelegateVirtualOverrideFix(Action<string> log)
+    {
+        try
+        {
+            MethodInfo ping = typeof(VirtualBaseProbe).GetMethod(nameof(VirtualBaseProbe.Ping))!;
+            Delegate d = ping.CreateDelegate(typeof(Action), new VirtualDerivedProbe());
+            MethodInfo resolved = d.Method;
+            bool pass = resolved.DeclaringType == typeof(VirtualDerivedProbe);
+            log($"[Compat] Delegate.Method virtual override fix: {(pass ? "PASS" : "FAIL")} ({resolved.DeclaringType?.Name}.{resolved.Name})");
+        }
+        catch (Exception ex)
+        {
+            log($"[Compat] Delegate.Method virtual override verification failed: {ex.Message}");
+        }
+    }
 }
