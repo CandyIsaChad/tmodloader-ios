@@ -41,6 +41,7 @@ targets:
           - "-Wl,-u,_tml_txm_patch_data"
           - "-Wl,-u,_tml_vm_readable_size"
           - "-Wl,-u,_tml_txm_flush_icache"
+          - "-Wl,-u,_tml_probe_https"
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
           - "@executable_path/Frameworks"

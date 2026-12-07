@@ -3,13 +3,13 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
-using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using SteamKit2;
 using SteamKit2.Authentication;
 using SteamKit2.CDN;
+using SteamKit2.Discovery;
 using SteamKit2.Internal;
 
 namespace ManagedProbe;
@@ -858,16 +858,13 @@ internal sealed partial class SteamManager
         string destPath = Path.Combine(itemDir, rawName);
         string tmpPath = destPath + ".tmltmp";
 
-        using var http = new HttpClient(new SocketsHttpHandler
-        {
-            UseProxy = false,
-            AutomaticDecompression = DecompressionMethods.All,
-            ConnectTimeout = TimeSpan.FromSeconds(15),
-        })
-        {
-            Timeout = TimeSpan.FromMinutes(10),
-        };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("tModLoader-iOS/0.3");
+        using HttpClient http = IosHttpHelper.CreateHttpClient(
+            allowDecompression: true,
+            connectTimeout: TimeSpan.FromSeconds(15),
+            totalTimeout: TimeSpan.FromMinutes(10),
+            userAgentProduct: "tModLoader-iOS",
+            userAgentVersion: "0.3"
+        );
         using HttpResponseMessage resp = await http.GetAsync(details.file_url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
         long totalBytes = resp.Content.Headers.ContentLength ?? (long)details.file_size;
@@ -1627,18 +1624,27 @@ internal sealed partial class SteamManager
             return;
         }
 
+        await IosHttpHelper.RunNetworkProbeOnceAsync(_log, ct).ConfigureAwait(false);
+
         s_lastSk2Error = null;
-        ProtocolTypes[] schedules =
+        (ProtocolTypes Protocols, bool AllowDirectoryFetch)[] schedules =
         {
-            ProtocolTypes.WebSocket | ProtocolTypes.Tcp,
-            ProtocolTypes.Tcp,
+            (ProtocolTypes.WebSocket | ProtocolTypes.Tcp, true),
+            (ProtocolTypes.Tcp, true),
+            (ProtocolTypes.Tcp, false),
+            (ProtocolTypes.WebSocket, false),
         };
 
         Exception? lastError = null;
         int attemptNum = 0;
 
-        foreach (ProtocolTypes protocols in schedules)
+        foreach ((ProtocolTypes protocols, bool allowDirectoryFetch) in schedules)
         {
+            ct.ThrowIfCancellationRequested();
+            attemptNum++;
+            _log($"[STEAM] Connect attempt {attemptNum} ({protocols}, dir={allowDirectoryFetch})...");
+
+            TaskCompletionSource<bool> connectTcs;
             lock (_clientLock)
             {
                 if (_steamClient != null && _steamClient.IsConnected && _pumpRunning)
@@ -1646,50 +1652,34 @@ internal sealed partial class SteamManager
                     _connected = true;
                     return;
                 }
-                CreateClientLocked(protocols);
+                CreateClientLocked(protocols, allowDirectoryFetch);
+                connectTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _connectTcs = connectTcs;
+                _steamClient!.Connect();
             }
 
-            for (int tryIdx = 0; tryIdx < 2; tryIdx++)
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(s_connectTimeout);
+            try
             {
-                ct.ThrowIfCancellationRequested();
-                attemptNum++;
-                _log($"[STEAM] Connect attempt {attemptNum} ({protocols})...");
-
-                TaskCompletionSource<bool> connectTcs;
-                lock (_clientLock)
-                {
-                    if (_steamClient == null)
-                    {
-                        CreateClientLocked(protocols);
-                    }
-                    connectTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                    _connectTcs = connectTcs;
-                    _steamClient!.Connect();
-                }
-
-                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                timeoutCts.CancelAfter(s_connectTimeout);
-                try
-                {
-                    await connectTcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
-                    return;
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    DisconnectClient();
-                    throw;
-                }
-                catch (OperationCanceledException)
-                {
-                    lastError = new TimeoutException($"Timed out connecting to Steam CM ({protocols}).");
-                    _log($"[STEAM] Attempt {attemptNum} timed out.");
-                    try { _steamClient?.Disconnect(); } catch { }
-                }
-                catch (Exception ex)
-                {
-                    lastError = ex;
-                    _log($"[STEAM] Attempt {attemptNum} failed: {ex.Message}");
-                }
+                await connectTcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+                return;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                DisconnectClient();
+                throw;
+            }
+            catch (OperationCanceledException)
+            {
+                lastError = new TimeoutException($"Timed out connecting to Steam CM ({protocols}, dir={allowDirectoryFetch}).");
+                _log($"[STEAM] Attempt {attemptNum} timed out.");
+                try { _steamClient?.Disconnect(); } catch { }
+            }
+            catch (Exception ex)
+            {
+                lastError = ex;
+                _log($"[STEAM] Attempt {attemptNum} failed: {ex.Message}");
             }
         }
 
@@ -1701,14 +1691,21 @@ internal sealed partial class SteamManager
         );
     }
 
-    private void CreateClientLocked(ProtocolTypes protocols)
+    private void CreateClientLocked(ProtocolTypes protocols, bool allowDirectoryFetch)
     {
         StopClientLocked();
 
-        SteamConfiguration cfg = SteamConfiguration.Create(b => b
-            .WithProtocolTypes(protocols)
-            .WithMachineInfoProvider(new IosMachineInfoProvider(_docsDir))
-            .WithHttpClientFactory(CreateIosHttpClient));
+        SteamConfiguration cfg = SteamConfiguration.Create(b =>
+        {
+            b.WithProtocolTypes(protocols)
+             .WithDirectoryFetch(allowDirectoryFetch)
+             .WithMachineInfoProvider(new IosMachineInfoProvider(_docsDir))
+             .WithHttpClientFactory(CreateIosHttpClient);
+            if (!allowDirectoryFetch)
+            {
+                b.WithServerListProvider(new StaticFallbackServerListProvider());
+            }
+        });
         _steamClient = new SteamClient(cfg);
         _callbackManager = new CallbackManager(_steamClient);
         _steamUser = _steamClient.GetHandler<SteamUser>();
@@ -1839,11 +1836,14 @@ internal sealed partial class SteamManager
     private void StopClientLocked()
     {
         _pumpRunning = false;
-        try
+        if (_loggedOn && _steamClient is { IsConnected: true })
         {
-            _steamUser?.LogOff();
+            try
+            {
+                _steamUser?.LogOff();
+            }
+            catch { }
         }
-        catch { }
         try
         {
             _steamClient?.Disconnect();
@@ -2011,18 +2011,31 @@ internal sealed partial class SteamManager
 
     private static HttpClient CreateIosHttpClient(HttpClientPurpose purpose)
     {
-        var handler = new SocketsHttpHandler
+        return IosHttpHelper.CreateHttpClient(
+            allowDecompression: purpose != HttpClientPurpose.CMWebSocket,
+            connectTimeout: TimeSpan.FromSeconds(15),
+            totalTimeout: TimeSpan.FromSeconds(30),
+            userAgentProduct: "SteamKit",
+            userAgentVersion: "3.5.0"
+        );
+    }
+
+    private sealed class StaticFallbackServerListProvider : IServerListProvider
+    {
+        public DateTime LastServerListRefresh => DateTime.UtcNow;
+
+        public Task<IEnumerable<ServerRecord>> FetchServerListAsync()
         {
-            UseProxy = false,
-            AutomaticDecompression = purpose == HttpClientPurpose.CMWebSocket
-                ? DecompressionMethods.None
-                : DecompressionMethods.All,
-            ConnectTimeout = TimeSpan.FromSeconds(15),
-            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
-        };
-        var client = new HttpClient(handler, disposeHandler: true);
-        client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("SteamKit", "3.5.0"));
-        return client;
+            IEnumerable<ServerRecord> records = new[]
+            {
+                ServerRecord.CreateWebSocketServer(SmartCMServerList.DefaultServerWebsocket),
+                ServerRecord.CreateDnsSocketServer(SmartCMServerList.DefaultServerNetfilter),
+            };
+            return Task.FromResult(records);
+        }
+
+        public Task UpdateServerListAsync(IEnumerable<ServerRecord> endpoints)
+            => Task.CompletedTask;
     }
 
     private sealed class IosMachineInfoProvider : IMachineInfoProvider

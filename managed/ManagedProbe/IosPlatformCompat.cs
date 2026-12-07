@@ -21,6 +21,9 @@ internal static class IosPlatformCompat
                 return;
             }
 
+            AppContext.SetSwitch("System.Net.Security.UseNetworkFramework", true);
+            log("[Compat] System.Net.Security.UseNetworkFramework=true");
+
             IosTxmMonoMod.EnsureInitialized(log);
 
             InstallGetterHook(

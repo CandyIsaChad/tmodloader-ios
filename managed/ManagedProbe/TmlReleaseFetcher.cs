@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.IO.Compression;
-using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
 
@@ -116,17 +115,13 @@ internal static class TmlReleaseFetcher
         Directory.CreateDirectory(installDir);
         Directory.CreateDirectory(downloadsDir);
 
-        using var http = new HttpClient(new SocketsHttpHandler
-        {
-            UseProxy = false,
-            AutomaticDecompression = DecompressionMethods.All,
-            ConnectTimeout = TimeSpan.FromSeconds(15),
-        })
-        {
-            Timeout = TimeSpan.FromMinutes(10),
-        };
-        http.DefaultRequestHeaders.UserAgent.Clear();
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("tModLoader-iOS/0.3");
+        using HttpClient http = IosHttpHelper.CreateHttpClient(
+            allowDecompression: true,
+            connectTimeout: TimeSpan.FromSeconds(15),
+            totalTimeout: TimeSpan.FromMinutes(10),
+            userAgentProduct: "tModLoader-iOS",
+            userAgentVersion: "0.3"
+        );
         http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
 
         string tag = FallbackTag;

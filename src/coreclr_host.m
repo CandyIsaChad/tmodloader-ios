@@ -256,6 +256,7 @@ static bool ensure_coreclr_booted(void) {
     setenv("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "0", 1);
     setenv("DOTNET_ReadyToRun", "0", 1);
     setenv("DOTNET_TieredCompilation", "0", 1);
+    setenv("DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK", "1", 1);
     crash_trace_step("[STEP 6] TXM pool set, error writer set, env vars configured.");
 
     NSUInteger tpaCount = 0;
@@ -544,4 +545,73 @@ void coreclr_host_steam_command(const char *cmd, const char *json_args) {
             dispatchFn(cmdCopy.UTF8String, argsCopy.UTF8String);
         }
     });
+}
+
+__attribute__((used, visibility("default")))
+int tml_probe_https(const char *url_cstr, char *out_buf, int out_buf_len) {
+    if (!out_buf || out_buf_len <= 0) {
+        return -1;
+    }
+    out_buf[0] = '\0';
+    if (!url_cstr || url_cstr[0] == '\0') {
+        snprintf(out_buf, (size_t)out_buf_len, "Invalid URL (null or empty)");
+        return -1;
+    }
+
+    @autoreleasepool {
+        NSString *urlStr = [NSString stringWithUTF8String:url_cstr];
+        NSURL *url = urlStr ? [NSURL URLWithString:urlStr] : nil;
+        if (!url) {
+            snprintf(out_buf, (size_t)out_buf_len, "Invalid URL");
+            return -1;
+        }
+
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.timeoutIntervalForRequest = 6.0;
+        cfg.timeoutIntervalForResource = 6.0;
+
+        NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg];
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block int rc = -1;
+        __block NSString *resultDesc = @"Unknown";
+        CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+
+        NSURLSessionDataTask *task = [session dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            double elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0;
+            if (error) {
+                rc = -1;
+                resultDesc = [NSString stringWithFormat:@"ERR domain=%@ code=%ld %@ (%.0f ms)",
+                    error.domain ?: @"?",
+                    (long)error.code,
+                    error.localizedDescription ?: @"",
+                    elapsedMs];
+            } else if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+                NSHTTPURLResponse *httpResp = (NSHTTPURLResponse *)response;
+                rc = (int)httpResp.statusCode;
+                resultDesc = [NSString stringWithFormat:@"HTTP %ld (%lu bytes) in %.0f ms",
+                    (long)httpResp.statusCode,
+                    (unsigned long)data.length,
+                    elapsedMs];
+            } else {
+                rc = -1;
+                resultDesc = [NSString stringWithFormat:@"Non-HTTP response (%lu bytes) in %.0f ms",
+                    (unsigned long)data.length,
+                    elapsedMs];
+            }
+            dispatch_semaphore_signal(sem);
+        }];
+        [task resume];
+
+        long waitRes = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(7LL * NSEC_PER_SEC)));
+        if (waitRes != 0) {
+            [session invalidateAndCancel];
+            snprintf(out_buf, (size_t)out_buf_len, "TIMEOUT (7000 ms)");
+            return -1;
+        }
+
+        [session finishTasksAndInvalidate];
+        const char *descUtf8 = resultDesc.UTF8String;
+        snprintf(out_buf, (size_t)out_buf_len, "%s", descUtf8 ? descUtf8 : "");
+        return rc;
+    }
 }

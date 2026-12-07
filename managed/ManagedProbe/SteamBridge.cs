@@ -234,7 +234,7 @@ public static class SteamBridge
         }
         catch (Exception ex)
         {
-            Log($"[SteamBridge] Command '{cmd}' error: {ex.Message}");
+            Log($"[SteamBridge] Command '{cmd}' error: {ex}");
             return -1;
         }
     }
@@ -248,6 +248,7 @@ public static class SteamBridge
         }
 
         CancellationTokenSource cts;
+        CancellationTokenSource? prevCts = null;
         lock (s_opLock)
         {
             if (s_activeCts != null)
@@ -257,8 +258,7 @@ public static class SteamBridge
                 {
                     Log($"[SteamBridge] Cancelling active '{s_activeOpName}' before '{opName}'...");
                     CancelPendingPromptsLocked();
-                    try { s_activeCts.Cancel(); } catch { }
-                    s_activeCts.Dispose();
+                    prevCts = s_activeCts;
                     s_activeCts = null;
                     s_activeOpName = null;
                 }
@@ -272,6 +272,11 @@ public static class SteamBridge
             cts = new CancellationTokenSource();
             s_activeCts = cts;
             s_activeOpName = opName;
+        }
+
+        if (prevCts != null)
+        {
+            try { prevCts.Cancel(); } catch { }
         }
 
         _ = Task.Run(async () =>
@@ -302,21 +307,27 @@ public static class SteamBridge
                         s_activeOpName = null;
                     }
                 }
-                cts.Dispose();
+                try { cts.Dispose(); } catch { }
             }
         });
     }
 
     private static void CancelActiveOperation()
     {
+        CancellationTokenSource? toCancel = null;
         lock (s_opLock)
         {
             CancelPendingPromptsLocked();
             if (s_activeCts != null)
             {
                 Log($"[SteamBridge] Cancelling '{s_activeOpName}'...");
-                try { s_activeCts.Cancel(); } catch { }
+                toCancel = s_activeCts;
             }
+        }
+
+        if (toCancel != null)
+        {
+            try { toCancel.Cancel(); } catch { }
         }
     }
 
