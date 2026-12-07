@@ -4,6 +4,7 @@
 #import "jit_probe.h"
 
 #import <CoreImage/CoreImage.h>
+#import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 
 @interface TMLSteamManagerViewController : UIViewController <UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate>
@@ -53,6 +54,10 @@
 
 @property (nonatomic, assign) BOOL loggedOn;
 @property (nonatomic, assign) BOOL isBusy;
+
+- (void)handleManagedEvent:(NSString *)eventType payload:(NSDictionary *)payload;
+- (void)presentPromptWithTitle:(NSString *)title message:(NSString *)message requestId:(int)requestId;
+- (void)handleBootFinished:(BOOL)ok;
 @end
 
 static __weak TMLSteamManagerViewController *g_activeSteamVC = nil;
@@ -1016,6 +1021,7 @@ static void on_steam_boot_done(bool ok) {
             UIButton *btn = [self makeButtonWithTitle:@"Install"
                                                 color:[UIColor colorWithRed:0.18 green:0.52 blue:0.36 alpha:1.0]
                                                action:@selector(handleInstallRowButton:)];
+            btn.translatesAutoresizingMaskIntoConstraints = YES;
             [btn sizeToFit];
             cell.accessoryView = btn;
         }
@@ -1048,6 +1054,7 @@ static void on_steam_boot_done(bool ok) {
             UIButton *btn = [self makeButtonWithTitle:@"Delete"
                                                 color:[UIColor colorWithRed:0.62 green:0.22 blue:0.22 alpha:1.0]
                                                action:@selector(handleDeleteRowButton:)];
+            btn.translatesAutoresizingMaskIntoConstraints = YES;
             [btn sizeToFit];
             cell.accessoryView = btn;
         }

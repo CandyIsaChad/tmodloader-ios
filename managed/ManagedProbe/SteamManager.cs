@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
+using System.Net;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -510,8 +511,8 @@ internal sealed partial class SteamManager
 
         string trimmed = (query ?? string.Empty).Trim();
         uint queryType = string.IsNullOrEmpty(trimmed)
-            ? (uint)EPublishedFileQueryType.k_PublishedFileQueryType_RankedByTotalUniqueSubscriptions
-            : (uint)EPublishedFileQueryType.k_PublishedFileQueryType_RankedByTextSearch;
+            ? (uint)SteamKit2.Internal.EPublishedFileQueryType.k_PublishedFileQueryType_RankedByTotalUniqueSubscriptions
+            : (uint)SteamKit2.Internal.EPublishedFileQueryType.k_PublishedFileQueryType_RankedByTextSearch;
 
         var req = new CPublishedFile_QueryFiles_Request
         {
@@ -778,7 +779,7 @@ internal sealed partial class SteamManager
         CancellationToken ct)
     {
         string title = string.IsNullOrWhiteSpace(details.title) ? details.publishedfileid.ToString(CultureInfo.InvariantCulture) : details.title;
-        IReadOnlyCollection<SteamKit2.CDN.Server> allServers = await _steamContent!.GetServersForSteamPipe(_steamClient!.CellID).ToTask().WaitAsync(ct).ConfigureAwait(false);
+        IReadOnlyCollection<SteamKit2.CDN.Server> allServers = await _steamContent!.GetServersForSteamPipe(_steamClient!.CellID).WaitAsync(ct).ConfigureAwait(false);
         List<SteamKit2.CDN.Server> servers = FilterCdnServers(allServers, TmlAppId);
         if (servers.Count == 0)
         {
@@ -896,7 +897,7 @@ internal sealed partial class SteamManager
         CancellationToken ct)
     {
         IReadOnlyCollection<SteamKit2.CDN.Server> allServers =
-            await _steamContent!.GetServersForSteamPipe(_steamClient!.CellID).ToTask().WaitAsync(ct).ConfigureAwait(false);
+            await _steamContent!.GetServersForSteamPipe(_steamClient!.CellID).WaitAsync(ct).ConfigureAwait(false);
         List<SteamKit2.CDN.Server> servers = FilterCdnServers(allServers, appId);
         if (servers.Count == 0)
         {
@@ -960,7 +961,7 @@ internal sealed partial class SteamManager
                     appId,
                     manifestId,
                     isUgc ? null : "public"
-                ).ToTask().WaitAsync(ct).ConfigureAwait(false);
+                ).WaitAsync(ct).ConfigureAwait(false);
                 requestCodeExpiry = DateTime.UtcNow.AddMinutes(4);
                 if (requestCode == 0)
                 {
@@ -1266,7 +1267,7 @@ internal sealed partial class SteamManager
 
     private async Task RequestCdnAuthTokenAsync(uint appId, uint depotId, string host, CancellationToken ct)
     {
-        SteamContent.CDNAuthToken auth = await _steamContent!.GetCDNAuthToken(appId, depotId, host).ToTask().WaitAsync(ct).ConfigureAwait(false);
+        SteamContent.CDNAuthToken auth = await _steamContent!.GetCDNAuthToken(appId, depotId, host).WaitAsync(ct).ConfigureAwait(false);
         if (auth.Result == EResult.OK && !string.IsNullOrEmpty(auth.Token))
         {
             _cdnAuthTokens[(depotId, host)] = auth.Token;
@@ -1843,7 +1844,10 @@ internal sealed partial class SteamManager
         File.WriteAllText(SessionPath, json);
         try
         {
-            File.SetUnixFileMode(SessionPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(SessionPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            }
         }
         catch
         {
