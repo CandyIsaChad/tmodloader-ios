@@ -423,6 +423,9 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    steam_ui_dismiss();
+    hud_detach();
+
     if (g_gamepad) {
         SDL_CloseGamepad(g_gamepad);
         g_gamepad = NULL;
@@ -437,9 +440,6 @@ int main(int argc, char *argv[]) {
     }
 
     if (launch_tml) {
-        steam_ui_dismiss();
-        hud_detach();
-
         SDL_QuitSubSystem(SDL_INIT_GAMEPAD | SDL_INIT_VIDEO | SDL_INIT_EVENTS);
 
         SDL_SetHint("FNA3D_FORCE_DRIVER", "Metal");
