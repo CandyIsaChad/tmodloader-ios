@@ -73,12 +73,13 @@ internal static class IosHttpHelper
             .ToArray();
 
         Exception? lastEx = null;
+        Exception? firstIpv4Error = null;
         foreach (IPAddress ip in ordered)
         {
             ct.ThrowIfCancellationRequested();
 
             using var perIpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            perIpCts.CancelAfter(TimeSpan.FromSeconds(5));
+            perIpCts.CancelAfter(TimeSpan.FromSeconds(3));
 
             var socket = new Socket(ip.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
             {
@@ -106,9 +107,24 @@ internal static class IosHttpHelper
             catch (Exception ex)
             {
                 try { socket.Dispose(); } catch { }
-                lastEx = ex is OperationCanceledException
-                    ? new TimeoutException($"TCP connect to {ip}:{port} timed out after 5s.", ex)
+                Exception err = ex is OperationCanceledException
+                    ? new TimeoutException($"TCP connect to {ip}:{port} timed out after 3s.", ex)
                     : ex;
+
+                if (ip.AddressFamily == AddressFamily.InterNetwork)
+                {
+                    firstIpv4Error ??= err;
+                    lastEx = err;
+                }
+                else if (err is SocketException { SocketErrorCode: SocketError.HostUnreachable or SocketError.NetworkUnreachable } &&
+                         firstIpv4Error != null)
+                {
+                    lastEx = firstIpv4Error;
+                }
+                else
+                {
+                    lastEx = err;
+                }
             }
         }
 
@@ -474,5 +490,77 @@ internal static class IosHttpHelper
             depth++;
         }
         return sb.ToString();
+    }
+
+    public static async Task<long> ProbeTcpLatencyMsAsync(string host, int port, TimeSpan timeout, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(host) || port <= 0)
+        {
+            return -1;
+        }
+
+        using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        probeCts.CancelAfter(timeout);
+
+        try
+        {
+            IPAddress[] raw = IPAddress.TryParse(host, out IPAddress? literal)
+                ? new[] { literal }
+                : await Dns.GetHostAddressesAsync(host, probeCts.Token).ConfigureAwait(false);
+
+            if (raw.Length == 0)
+            {
+                return -1;
+            }
+
+            IPAddress[] ordered = raw
+                .OrderBy(ip => ip.AddressFamily == AddressFamily.InterNetwork ? 0 : ip.AddressFamily == AddressFamily.InterNetworkV6 ? 1 : 2)
+                .ToArray();
+
+            var sw = Stopwatch.StartNew();
+            foreach (IPAddress ip in ordered)
+            {
+                probeCts.Token.ThrowIfCancellationRequested();
+
+                var socket = new Socket(ip.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
+                {
+                    NoDelay = true,
+                };
+                try
+                {
+                    if (s_useSyncConnect)
+                    {
+                        await ConnectSyncAsync(socket, ip, port, probeCts.Token).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await socket.ConnectAsync(ip, port, probeCts.Token).ConfigureAwait(false);
+                    }
+                    return sw.ElapsedMilliseconds;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    // Try next resolved IP before probe timeout expires.
+                }
+                finally
+                {
+                    try { socket.Dispose(); } catch { }
+                }
+            }
+
+            return -1;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return -1;
+        }
     }
 }

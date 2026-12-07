@@ -104,6 +104,7 @@ internal sealed partial class SteamManager
     private static int s_debugLogHooked;
     private static Action<string>? s_debugLogSink;
     private static volatile string? s_lastSk2Error;
+    private static long s_lastCdnDebugLogTick = -2000;
 
     private readonly string _docsDir;
     private readonly Action<string> _log;
@@ -158,6 +159,15 @@ internal sealed partial class SteamManager
                     msg.Contains("error", StringComparison.OrdinalIgnoreCase))
                 {
                     s_lastSk2Error = line;
+                }
+                if (string.Equals(cat, "CDN", StringComparison.OrdinalIgnoreCase))
+                {
+                    long now = Environment.TickCount64;
+                    long prev = Volatile.Read(ref s_lastCdnDebugLogTick);
+                    if (now - prev < 2000 || Interlocked.CompareExchange(ref s_lastCdnDebugLogTick, now, prev) != prev)
+                    {
+                        return;
+                    }
                 }
                 s_debugLogSink?.Invoke(line);
             });
@@ -801,17 +811,13 @@ internal sealed partial class SteamManager
         CancellationToken ct)
     {
         string title = string.IsNullOrWhiteSpace(details.title) ? details.publishedfileid.ToString(CultureInfo.InvariantCulture) : details.title;
-        IReadOnlyCollection<SteamKit2.CDN.Server> allServers = await _steamContent!.GetServersForSteamPipe(_steamClient!.CellID).WaitAsync(ct).ConfigureAwait(false);
-        List<SteamKit2.CDN.Server> servers = FilterCdnServers(allServers, TmlAppId);
-        if (servers.Count == 0)
-        {
-            throw new InvalidOperationException("No Steam CDN servers available for Workshop download.");
-        }
+        string label = $"Mod: {title}";
+        CdnServerPool serverPool = await CreateHealthyCdnServerPoolAsync(TmlAppId, label, ct).ConfigureAwait(false);
 
         using var cdnClient = new SteamKit2.CDN.Client(_steamClient);
         DepotManifest manifest = await DownloadManifestWithRetryAsync(
             cdnClient,
-            servers,
+            serverPool,
             TmlAppId,
             workshopDepotId,
             details.hcontent_file,
@@ -825,7 +831,7 @@ internal sealed partial class SteamManager
 
         await DownloadManifestSelectedFilesAsync(
             cdnClient,
-            servers,
+            serverPool,
             TmlAppId,
             workshopDepotId,
             depotKey,
@@ -840,7 +846,7 @@ internal sealed partial class SteamManager
                 }
                 return norm;
             },
-            $"Mod: {title}",
+            label,
             ct
         ).ConfigureAwait(false);
     }
@@ -923,21 +929,16 @@ internal sealed partial class SteamManager
         string label,
         CancellationToken ct)
     {
-        IReadOnlyCollection<SteamKit2.CDN.Server> allServers =
-            await _steamContent!.GetServersForSteamPipe(_steamClient!.CellID).WaitAsync(ct).ConfigureAwait(false);
-        List<SteamKit2.CDN.Server> servers = FilterCdnServers(allServers, appId);
-        if (servers.Count == 0)
-        {
-            throw new InvalidOperationException($"No Steam CDN servers returned for AppID {appId}.");
-        }
+        ReportProgress(0.01, $"{label}: Probing Steam CDN servers...", 0, 0, 0, 0, 0);
+        CdnServerPool serverPool = await CreateHealthyCdnServerPoolAsync(appId, label, ct).ConfigureAwait(false);
 
-        _log($"[{label}] Using {servers.Count} CDN servers (primary: {servers[0].Host}). Downloading manifest {manifestId}...");
+        _log($"[{label}] Using {serverPool.ActiveCount}/{serverPool.TotalCount} CDN servers (primary: {serverPool.PrimaryHost}). Downloading manifest {manifestId}...");
         ReportProgress(0.02, $"{label}: Downloading manifest...", 0, 0, 0, 0, 0);
 
         using var cdnClient = new SteamKit2.CDN.Client(_steamClient);
         DepotManifest manifest = await DownloadManifestWithRetryAsync(
             cdnClient,
-            servers,
+            serverPool,
             appId,
             depotId,
             manifestId,
@@ -949,7 +950,7 @@ internal sealed partial class SteamManager
         List<DepotManifest.FileData> files = manifest.Files ?? new List<DepotManifest.FileData>();
         return await DownloadManifestSelectedFilesAsync(
             cdnClient,
-            servers,
+            serverPool,
             appId,
             depotId,
             depotKey,
@@ -963,7 +964,7 @@ internal sealed partial class SteamManager
 
     private async Task<DepotManifest> DownloadManifestWithRetryAsync(
         SteamKit2.CDN.Client cdnClient,
-        List<SteamKit2.CDN.Server> servers,
+        CdnServerPool serverPool,
         uint appId,
         uint depotId,
         ulong manifestId,
@@ -974,12 +975,13 @@ internal sealed partial class SteamManager
         ulong requestCode = 0;
         DateTime requestCodeExpiry = DateTime.MinValue;
         Exception? lastError = null;
-        int maxAttempts = Math.Min(servers.Count * 2, 12);
+        int maxAttempts = Math.Clamp(serverPool.TotalCount * 2, 6, 12);
+        var triedHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
             ct.ThrowIfCancellationRequested();
-            SteamKit2.CDN.Server server = servers[attempt % servers.Count];
+            SteamKit2.CDN.Server server = serverPool.Acquire(triedHosts);
 
             if (requestCode == 0 || DateTime.UtcNow >= requestCodeExpiry)
             {
@@ -1000,7 +1002,7 @@ internal sealed partial class SteamManager
 
             try
             {
-                return await cdnClient.DownloadManifestAsync(
+                DepotManifest manifest = await cdnClient.DownloadManifestAsync(
                     depotId,
                     manifestId,
                     requestCode,
@@ -1009,6 +1011,8 @@ internal sealed partial class SteamManager
                     null,
                     cdnToken
                 ).WaitAsync(ct).ConfigureAwait(false);
+                serverPool.ReportSuccess(server);
+                return manifest;
             }
             catch (SteamKitWebRequestException ex) when (ex.StatusCode == HttpStatusCode.Forbidden && server.Host != null && !_cdnAuthTokens.ContainsKey((depotId, server.Host)))
             {
@@ -1017,6 +1021,11 @@ internal sealed partial class SteamManager
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                if (!string.IsNullOrEmpty(server.Host))
+                {
+                    triedHosts.Add(server.Host);
+                }
+                serverPool.ReportFailure(server, quarantine: true);
                 lastError = ex;
                 _log($"[CDN] Manifest retry {attempt + 1}/{maxAttempts} ({server.Host}): {ex.Message}");
             }
@@ -1027,7 +1036,7 @@ internal sealed partial class SteamManager
 
     private async Task<(int FileCount, long TotalBytes)> DownloadManifestSelectedFilesAsync(
         SteamKit2.CDN.Client cdnClient,
-        List<SteamKit2.CDN.Server> servers,
+        CdnServerPool serverPool,
         uint appId,
         uint depotId,
         byte[]? depotKey,
@@ -1136,16 +1145,18 @@ internal sealed partial class SteamManager
 
         MaybeReport(pending[0].RelPath, force: true);
 
-        using var fileLimiter = new SemaphoreSlim(4, 4);
-        using var chunkLimiter = new SemaphoreSlim(6, 6);
-        int serverCursor = 0;
+        using var chunkLimiter = new SemaphoreSlim(12, 12);
 
-        async Task DownloadSingleFileAsync((DepotManifest.FileData File, string RelPath, string DestPath) item)
-        {
-            await fileLimiter.WaitAsync(ct).ConfigureAwait(false);
-            try
+        await Parallel.ForEachAsync(
+            pending,
+            new ParallelOptions
             {
-                ct.ThrowIfCancellationRequested();
+                MaxDegreeOfParallelism = 12,
+                CancellationToken = ct,
+            },
+            async (item, itemCt) =>
+            {
+                itemCt.ThrowIfCancellationRequested();
                 string? parentDir = Path.GetDirectoryName(item.DestPath);
                 if (!string.IsNullOrEmpty(parentDir))
                 {
@@ -1156,6 +1167,49 @@ internal sealed partial class SteamManager
                 if (item.File.TotalSize == 0 || item.File.Chunks.Count == 0)
                 {
                     await using var empty = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None);
+                }
+                else if (item.File.Chunks.Count == 1)
+                {
+                    DepotManifest.ChunkData chunk = item.File.Chunks[0];
+                    await chunkLimiter.WaitAsync(itemCt).ConfigureAwait(false);
+                    int bufLen = Math.Max(1, Math.Max((int)chunk.UncompressedLength, (int)chunk.CompressedLength));
+                    byte[] buffer = ArrayPool<byte>.Shared.Rent(bufLen);
+                    try
+                    {
+                        int written = await DownloadChunkWithRetryAsync(
+                            cdnClient,
+                            serverPool,
+                            appId,
+                            depotId,
+                            chunk,
+                            buffer,
+                            depotKey,
+                            itemCt
+                        ).ConfigureAwait(false);
+
+                        await using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true))
+                        {
+                            if (chunk.Offset > 0)
+                            {
+                                fs.Seek((long)chunk.Offset, SeekOrigin.Begin);
+                            }
+                            await fs.WriteAsync(buffer.AsMemory(0, written), itemCt).ConfigureAwait(false);
+                            if ((ulong)written + chunk.Offset < item.File.TotalSize)
+                            {
+                                fs.SetLength((long)item.File.TotalSize);
+                            }
+                            await fs.FlushAsync(itemCt).ConfigureAwait(false);
+                        }
+
+                        Interlocked.Add(ref bytesCompleted, written);
+                        Interlocked.Add(ref newlyDownloadedBytes, written);
+                        MaybeReport(item.RelPath);
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(buffer);
+                        chunkLimiter.Release();
+                    }
                 }
                 else
                 {
@@ -1169,28 +1223,27 @@ internal sealed partial class SteamManager
                         DepotManifest.ChunkData chunk = item.File.Chunks[i];
                         chunkTasks[i] = Task.Run(async () =>
                         {
-                            await chunkLimiter.WaitAsync(ct).ConfigureAwait(false);
+                            await chunkLimiter.WaitAsync(itemCt).ConfigureAwait(false);
                             int bufLen = Math.Max(1, Math.Max((int)chunk.UncompressedLength, (int)chunk.CompressedLength));
                             byte[] buffer = ArrayPool<byte>.Shared.Rent(bufLen);
                             try
                             {
                                 int written = await DownloadChunkWithRetryAsync(
                                     cdnClient,
-                                    servers,
+                                    serverPool,
                                     appId,
                                     depotId,
                                     chunk,
                                     buffer,
                                     depotKey,
-                                    () => Interlocked.Increment(ref serverCursor),
-                                    ct
+                                    itemCt
                                 ).ConfigureAwait(false);
 
-                                await writeLock.WaitAsync(ct).ConfigureAwait(false);
+                                await writeLock.WaitAsync(itemCt).ConfigureAwait(false);
                                 try
                                 {
                                     fs.Seek((long)chunk.Offset, SeekOrigin.Begin);
-                                    await fs.WriteAsync(buffer.AsMemory(0, written), ct).ConfigureAwait(false);
+                                    await fs.WriteAsync(buffer.AsMemory(0, written), itemCt).ConfigureAwait(false);
                                 }
                                 finally
                                 {
@@ -1206,11 +1259,11 @@ internal sealed partial class SteamManager
                                 ArrayPool<byte>.Shared.Return(buffer);
                                 chunkLimiter.Release();
                             }
-                        }, ct);
+                        }, itemCt);
                     }
 
                     await Task.WhenAll(chunkTasks).ConfigureAwait(false);
-                    await fs.FlushAsync(ct).ConfigureAwait(false);
+                    await fs.FlushAsync(itemCt).ConfigureAwait(false);
                 }
 
                 if (item.File.FileHash is { Length: 20 })
@@ -1232,14 +1285,7 @@ internal sealed partial class SteamManager
                 Interlocked.Increment(ref filesDone);
                 MaybeReport(item.RelPath);
             }
-            finally
-            {
-                fileLimiter.Release();
-            }
-        }
-
-        Task[] allFileTasks = pending.Select(DownloadSingleFileAsync).ToArray();
-        await Task.WhenAll(allFileTasks).ConfigureAwait(false);
+        ).ConfigureAwait(false);
 
         MaybeReport(pending[^1].RelPath, force: true);
         return (totalFiles, totalBytes);
@@ -1247,28 +1293,27 @@ internal sealed partial class SteamManager
 
     private async Task<int> DownloadChunkWithRetryAsync(
         SteamKit2.CDN.Client cdnClient,
-        List<SteamKit2.CDN.Server> servers,
+        CdnServerPool serverPool,
         uint appId,
         uint depotId,
         DepotManifest.ChunkData chunk,
         byte[] buffer,
         byte[]? depotKey,
-        Func<int> nextServerIndex,
         CancellationToken ct)
     {
         Exception? lastErr = null;
-        int startIdx = nextServerIndex();
-        int maxAttempts = Math.Min(servers.Count * 2, 10);
+        int maxAttempts = Math.Clamp(serverPool.TotalCount, 6, 12);
+        var triedHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
             ct.ThrowIfCancellationRequested();
-            SteamKit2.CDN.Server server = servers[(int)((uint)(startIdx + attempt) % (uint)servers.Count)];
+            SteamKit2.CDN.Server server = serverPool.Acquire(triedHosts);
             _cdnAuthTokens.TryGetValue((depotId, server.Host ?? string.Empty), out string? cdnToken);
 
             try
             {
-                return await cdnClient.DownloadDepotChunkAsync(
+                int bytesWritten = await cdnClient.DownloadDepotChunkAsync(
                     depotId,
                     chunk,
                     server,
@@ -1277,6 +1322,8 @@ internal sealed partial class SteamManager
                     null,
                     cdnToken
                 ).WaitAsync(ct).ConfigureAwait(false);
+                serverPool.ReportSuccess(server);
+                return bytesWritten;
             }
             catch (SteamKitWebRequestException ex) when (ex.StatusCode == HttpStatusCode.Forbidden && server.Host != null && !_cdnAuthTokens.ContainsKey((depotId, server.Host)))
             {
@@ -1285,6 +1332,11 @@ internal sealed partial class SteamManager
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                if (!string.IsNullOrEmpty(server.Host))
+                {
+                    triedHosts.Add(server.Host);
+                }
+                serverPool.ReportFailure(server, quarantine: true);
                 lastErr = ex;
             }
         }
@@ -1416,18 +1468,253 @@ internal sealed partial class SteamManager
         return null;
     }
 
+    private async Task<CdnServerPool> CreateHealthyCdnServerPoolAsync(uint appId, string label, CancellationToken ct)
+    {
+        IReadOnlyCollection<SteamKit2.CDN.Server> allServers =
+            await _steamContent!.GetServersForSteamPipe(_steamClient!.CellID).WaitAsync(ct).ConfigureAwait(false);
+        List<SteamKit2.CDN.Server> servers = FilterCdnServers(allServers, appId);
+        if (servers.Count == 0)
+        {
+            throw new InvalidOperationException($"No Steam CDN servers returned for AppID {appId}.");
+        }
+
+        var candidates = new List<SteamKit2.CDN.Server>(24);
+        var candidateSet = new HashSet<SteamKit2.CDN.Server>();
+        foreach (SteamKit2.CDN.Server s in servers.Take(16))
+        {
+            if (candidateSet.Add(s))
+            {
+                candidates.Add(s);
+            }
+        }
+        foreach (SteamKit2.CDN.Server s in servers.Where(x => string.Equals(x.Type, "CDN", StringComparison.OrdinalIgnoreCase)))
+        {
+            if (candidates.Count >= 24)
+            {
+                break;
+            }
+            if (candidateSet.Add(s))
+            {
+                candidates.Add(s);
+            }
+        }
+
+        var sw = Stopwatch.StartNew();
+        using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        int liveFound = 0;
+
+        var probeResults = new (SteamKit2.CDN.Server Server, long LatencyMs)[candidates.Count];
+        Task[] probeTasks = new Task[candidates.Count];
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            int idx = i;
+            SteamKit2.CDN.Server s = candidates[idx];
+            int port = s.Port > 0
+                ? s.Port
+                : (s.Protocol == SteamKit2.CDN.Server.ConnectionProtocol.HTTPS ? 443 : 80);
+
+            probeTasks[idx] = Task.Run(async () =>
+            {
+                long ms = -1;
+                try
+                {
+                    ms = await IosHttpHelper.ProbeTcpLatencyMsAsync(s.Host!, port, TimeSpan.FromMilliseconds(2000), probeCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    ms = -1;
+                }
+                probeResults[idx] = (s, ms);
+                if (ms >= 0 && Interlocked.Increment(ref liveFound) == 6)
+                {
+                    try { probeCts.CancelAfter(250); } catch { }
+                }
+            }, CancellationToken.None);
+        }
+
+        await Task.WhenAll(probeTasks).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+
+        var live = probeResults.Where(r => r.LatencyMs >= 0).OrderBy(r => r.LatencyMs).ToList();
+        var dead = probeResults.Where(r => r.LatencyMs < 0).Select(r => r.Server).ToList();
+        var unprobed = servers.Where(s => !candidateSet.Contains(s)).ToList();
+
+        if (live.Count > 0)
+        {
+            _log($"[{label}] CDN probe: {live.Count}/{candidates.Count} reachable in {sw.ElapsedMilliseconds} ms (fastest: {live[0].Server.Host} {live[0].LatencyMs} ms; quarantined {dead.Count})");
+            return new CdnServerPool(
+                live.Select(r => r.Server),
+                dead.Concat(unprobed)
+            );
+        }
+
+        _log($"[{label}] CDN probe: 0/{candidates.Count} reachable in {sw.ElapsedMilliseconds} ms; falling back to all {servers.Count} filtered servers");
+        return new CdnServerPool(servers, Array.Empty<SteamKit2.CDN.Server>());
+    }
+
     private static List<SteamKit2.CDN.Server> FilterCdnServers(IReadOnlyCollection<SteamKit2.CDN.Server> servers, uint appId)
     {
-        return servers
+        var ordered = servers
             .Where(s =>
                 !string.IsNullOrEmpty(s.Host) &&
                 !s.SteamChinaOnly &&
+                !s.UseAsProxy &&
                 (string.Equals(s.Type, "SteamCache", StringComparison.OrdinalIgnoreCase) ||
                  string.Equals(s.Type, "CDN", StringComparison.OrdinalIgnoreCase)) &&
                 (s.AllowedAppIds.Length == 0 || s.AllowedAppIds.Contains(appId)))
             .OrderBy(s => s.Protocol == SteamKit2.CDN.Server.ConnectionProtocol.HTTPS ? 0 : 1)
-            .ThenBy(s => s.WeightedLoad)
-            .ToList();
+            .ThenBy(s => s.WeightedLoad);
+
+        var seen = new HashSet<(string Host, int Port, SteamKit2.CDN.Server.ConnectionProtocol Protocol)>();
+        var result = new List<SteamKit2.CDN.Server>();
+        foreach (SteamKit2.CDN.Server s in ordered)
+        {
+            int port = s.Port > 0
+                ? s.Port
+                : (s.Protocol == SteamKit2.CDN.Server.ConnectionProtocol.HTTPS ? 443 : 80);
+            if (seen.Add((s.Host!.ToLowerInvariant(), port, s.Protocol)))
+            {
+                result.Add(s);
+            }
+        }
+        return result;
+    }
+
+    private sealed class CdnServerPool
+    {
+        private sealed class Entry
+        {
+            public Entry(SteamKit2.CDN.Server server, long quarantinedUntilTick)
+            {
+                Server = server;
+                QuarantinedUntilTick = quarantinedUntilTick;
+            }
+
+            public SteamKit2.CDN.Server Server { get; }
+            public long QuarantinedUntilTick;
+            public int FailureCount;
+        }
+
+        private const long QuarantineDurationMs = 5 * 60 * 1000;
+        private readonly object _lock = new();
+        private readonly Entry[] _entries;
+        private uint _cursor;
+
+        public CdnServerPool(
+            IEnumerable<SteamKit2.CDN.Server> activeServers,
+            IEnumerable<SteamKit2.CDN.Server> quarantinedServers)
+        {
+            long until = Environment.TickCount64 + QuarantineDurationMs;
+            var list = new List<Entry>();
+            foreach (SteamKit2.CDN.Server s in activeServers)
+            {
+                list.Add(new Entry(s, 0));
+            }
+            foreach (SteamKit2.CDN.Server s in quarantinedServers)
+            {
+                list.Add(new Entry(s, until));
+            }
+            if (list.Count == 0)
+            {
+                throw new ArgumentException("CDN server pool cannot be empty.");
+            }
+            _entries = list.ToArray();
+        }
+
+        public int TotalCount => _entries.Length;
+
+        public int ActiveCount
+        {
+            get
+            {
+                long now = Environment.TickCount64;
+                lock (_lock)
+                {
+                    int count = 0;
+                    for (int i = 0; i < _entries.Length; i++)
+                    {
+                        if (now >= _entries[i].QuarantinedUntilTick)
+                        {
+                            count++;
+                        }
+                    }
+                    return count;
+                }
+            }
+        }
+
+        public string PrimaryHost => _entries[0].Server.Host ?? string.Empty;
+
+        public SteamKit2.CDN.Server Acquire(HashSet<string>? excludeHosts = null)
+        {
+            long now = Environment.TickCount64;
+            lock (_lock)
+            {
+                uint n = (uint)_entries.Length;
+                int start = (int)(unchecked(_cursor++) % n);
+
+                for (int i = 0; i < _entries.Length; i++)
+                {
+                    Entry e = _entries[(start + i) % _entries.Length];
+                    string host = e.Server.Host ?? string.Empty;
+                    if (now >= e.QuarantinedUntilTick && (excludeHosts == null || !excludeHosts.Contains(host)))
+                    {
+                        return e.Server;
+                    }
+                }
+
+                for (int i = 0; i < _entries.Length; i++)
+                {
+                    Entry e = _entries[(start + i) % _entries.Length];
+                    if (now >= e.QuarantinedUntilTick)
+                    {
+                        return e.Server;
+                    }
+                }
+
+                for (int i = 0; i < _entries.Length; i++)
+                {
+                    _entries[i].QuarantinedUntilTick = 0;
+                }
+                return _entries[start].Server;
+            }
+        }
+
+        public void ReportSuccess(SteamKit2.CDN.Server server)
+        {
+            lock (_lock)
+            {
+                for (int i = 0; i < _entries.Length; i++)
+                {
+                    if (ReferenceEquals(_entries[i].Server, server))
+                    {
+                        _entries[i].FailureCount = 0;
+                        _entries[i].QuarantinedUntilTick = 0;
+                        return;
+                    }
+                }
+            }
+        }
+
+        public void ReportFailure(SteamKit2.CDN.Server server, bool quarantine)
+        {
+            long until = Environment.TickCount64 + QuarantineDurationMs;
+            lock (_lock)
+            {
+                for (int i = 0; i < _entries.Length; i++)
+                {
+                    if (ReferenceEquals(_entries[i].Server, server))
+                    {
+                        _entries[i].FailureCount++;
+                        if (quarantine)
+                        {
+                            _entries[i].QuarantinedUntilTick = until;
+                        }
+                        return;
+                    }
+                }
+            }
+        }
     }
 
     private static HashSet<string> SelectLatestTmodRelativePaths(List<DepotManifest.FileData> files)
