@@ -10,7 +10,7 @@ using System.Text;
 
 namespace ManagedProbe;
 
-internal static unsafe class IosHttpHelper
+internal static class IosHttpHelper
 {
     private const string ProbeHost = "api.steampowered.com";
     private const int ProbePort = 443;
@@ -420,7 +420,7 @@ internal static unsafe class IosHttpHelper
         }
     }
 
-    private static void RunNativeHttpsProbe(Action<string> log)
+    private static unsafe void RunNativeHttpsProbe(Action<string> log)
     {
         try
         {
