@@ -597,6 +597,14 @@ internal static class IosTxmMonoMod
             NativeTxmHost.GetPoolInfo(out IntPtr rx, out IntPtr rw, out nuint size);
             log($"[MonoMod] Host TXM pool: rx=0x{(ulong)rx:X} rw=0x{(ulong)rw:X} size={size / (1024 * 1024)} MiB");
 
+            // iPadOS/iOS uname().machine returns the hardware model (e.g. "iPad16,6") instead of "arm64",
+            // so MonoMod's PlatformDetection leaves Architecture as Unknown unless seeded beforehand.
+            Type pd = typeof(PlatformDetection);
+            pd.GetField("os", BindingFlags.NonPublic | BindingFlags.Static)?.SetValue(null, OSKind.IOS);
+            pd.GetField("arch", BindingFlags.NonPublic | BindingFlags.Static)?.SetValue(null, ArchitectureKind.Arm64);
+            pd.GetField("platInitState", BindingFlags.NonPublic | BindingFlags.Static)?.SetValue(null, 1);
+            log($"[MonoMod] PlatformDetection: OS={PlatformDetection.OS} Arch={PlatformDetection.Architecture} Runtime={PlatformDetection.Runtime} Ver={PlatformDetection.RuntimeVersion}");
+
             var system = new IosTxmSystem();
             IArchitecture arch = PlatformTriple.CreateCurrentArchitecture(system);
             var runtime = new IosTxmRuntime();
