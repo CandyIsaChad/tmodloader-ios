@@ -28,7 +28,7 @@
 @property (nonatomic, strong) UILabel *steamAuthLabel;
 @property (nonatomic, strong) UIImageView *qrImageView;
 @property (nonatomic, strong) UILabel *qrHintLabel;
-@property (nonatomic, strong) UIButton *copyQrButton;
+@property (nonatomic, strong) UIButton *qrCopyButton;
 @property (nonatomic, copy) NSString *currentQrUrl;
 @property (nonatomic, strong) UITextField *usernameField;
 @property (nonatomic, strong) UITextField *passwordField;
@@ -452,13 +452,13 @@ static void on_steam_boot_done(bool ok) {
     UIButton *genQrBtn = [self makeButtonWithTitle:@"Generate QR Code"
                                              color:[UIColor colorWithRed:0.18 green:0.48 blue:0.72 alpha:1.0]
                                             action:@selector(handleGenerateQr)];
-    self.copyQrButton = [self makeButtonWithTitle:@"Copy QR Link"
+    self.qrCopyButton = [self makeButtonWithTitle:@"Copy QR Link"
                                             color:[UIColor colorWithRed:0.32 green:0.34 blue:0.44 alpha:1.0]
                                            action:@selector(handleCopyQr)];
-    self.copyQrButton.enabled = NO;
-    self.copyQrButton.alpha = 0.5;
+    self.qrCopyButton.enabled = NO;
+    self.qrCopyButton.alpha = 0.5;
 
-    UIStackView *qrButtons = [[UIStackView alloc] initWithArrangedSubviews:@[genQrBtn, self.copyQrButton]];
+    UIStackView *qrButtons = [[UIStackView alloc] initWithArrangedSubviews:@[genQrBtn, self.qrCopyButton]];
     qrButtons.translatesAutoresizingMaskIntoConstraints = NO;
     qrButtons.axis = UILayoutConstraintAxisHorizontal;
     qrButtons.spacing = 8.0;
@@ -878,14 +878,14 @@ static void on_steam_boot_done(bool ok) {
         if (url.length > 0) {
             self.qrImageView.image = [self renderQrImageForString:url];
             self.qrHintLabel.text = @"Scan this QR code with the Steam Mobile App -> Confirm Sign-In.";
-            self.copyQrButton.enabled = YES;
-            self.copyQrButton.alpha = 1.0;
+            self.qrCopyButton.enabled = YES;
+            self.qrCopyButton.alpha = 1.0;
             [self appendLog:@"[STEAM] QR code generated. Scan with Steam Mobile App."];
         } else {
             self.qrImageView.image = nil;
             self.qrHintLabel.text = @"Tap 'Generate QR Code' and scan with Steam Mobile App.";
-            self.copyQrButton.enabled = NO;
-            self.copyQrButton.alpha = 0.5;
+            self.qrCopyButton.enabled = NO;
+            self.qrCopyButton.alpha = 0.5;
         }
     } else if ([eventType isEqualToString:@"search_results"]) {
         NSArray *items = [payload[@"items"] isKindOfClass:[NSArray class]] ? payload[@"items"] : @[];
