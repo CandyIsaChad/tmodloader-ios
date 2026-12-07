@@ -1,15 +1,35 @@
 using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.CompilerServices;
+using Mono.Cecil.Cil;
+using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
 
 namespace ManagedProbe;
 
-internal static class IosPlatformCompat
+/// <summary>
+/// Compatibility hooks for .NET Process APIs that throw PlatformNotSupportedException on iOS.
+/// Public so ILHooks injected into System.Diagnostics.Process can call CreateFakeProcessInfo directly.
+/// </summary>
+public static class IosPlatformCompat
 {
     private static readonly object s_lock = new();
     private static readonly List<Hook> s_hooks = new();
+    private static readonly List<ILHook> s_ilHooks = new();
     private static readonly DateTime s_startTimeLocal = DateTime.Now;
     private static readonly DateTime s_startTimeUtc = DateTime.UtcNow;
+
+    private static readonly Type? s_processInfoType =
+        typeof(Process).Assembly.GetType("System.Diagnostics.ProcessInfo", throwOnError: false);
+
+    private static readonly ConstructorInfo? s_processInfoCtor =
+        s_processInfoType?.GetConstructor(
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+            binder: null,
+            Type.EmptyTypes,
+            modifiers: null);
+
+    private static readonly Dictionary<string, PropertyInfo?> s_processInfoProps = BuildProcessInfoPropertyMap();
     private static bool s_applied;
 
     public static void EnsureApplied(Action<string> log)
@@ -26,77 +46,214 @@ internal static class IosPlatformCompat
 
             IosTxmMonoMod.EnsureInitialized(log);
 
-            InstallHook(
-                typeof(Process).GetProperty(nameof(Process.StartTime), BindingFlags.Public | BindingFlags.Instance)?.GetGetMethod(),
-                HookStartTime,
-                "Process.get_StartTime",
-                log
-            );
-            InstallHook(
-                typeof(Process).GetProperty(nameof(Process.ProcessName), BindingFlags.Public | BindingFlags.Instance)?.GetGetMethod(),
-                HookProcessName,
-                "Process.get_ProcessName",
-                log
-            );
-            InstallHook(
-                typeof(Process).GetProperty(nameof(Process.TotalProcessorTime), BindingFlags.Public | BindingFlags.Instance)?.GetGetMethod(),
-                HookTotalProcessorTime,
-                "Process.get_TotalProcessorTime",
-                log
-            );
-            InstallHook(
-                typeof(Process).GetProperty(nameof(Process.PrivateMemorySize64), BindingFlags.Public | BindingFlags.Instance)?.GetGetMethod(),
-                HookEstimatedMemoryBytes,
-                "Process.get_PrivateMemorySize64",
-                log
-            );
-            InstallHook(
-                typeof(Process).GetProperty(nameof(Process.WorkingSet64), BindingFlags.Public | BindingFlags.Instance)?.GetGetMethod(),
-                HookEstimatedMemoryBytes,
-                "Process.get_WorkingSet64",
-                log
-            );
-            InstallHook(
-                typeof(Process).GetProperty(nameof(Process.VirtualMemorySize64), BindingFlags.Public | BindingFlags.Instance)?.GetGetMethod(),
-                HookEstimatedMemoryBytes,
-                "Process.get_VirtualMemorySize64",
-                log
-            );
-            InstallHook(
-                typeof(Process).GetProperty(nameof(Process.PagedMemorySize64), BindingFlags.Public | BindingFlags.Instance)?.GetGetMethod(),
-                HookEstimatedMemoryBytes,
-                "Process.get_PagedMemorySize64",
-                log
-            );
-            InstallHook(
-                typeof(Process).GetMethod(nameof(Process.Refresh), BindingFlags.Public | BindingFlags.Instance, Type.EmptyTypes),
-                HookRefresh,
-                "Process.Refresh",
-                log
-            );
-
-            using var proc = Process.GetCurrentProcess();
-            proc.Refresh();
-            DateTime st = proc.StartTime;
-            string name = proc.ProcessName;
-            long memMb = proc.PrivateMemorySize64 / (1024 * 1024);
-            log($"[Compat] Process hooks active: pid={proc.Id} name={name} start={st:HH:mm:ss} mem={memMb}MB");
+            InstallProcessManagerIlHooks(log);
+            InstallProcessPropertyHooks(log);
 
             s_applied = true;
         }
+
+        // Verify outside the JIT compilation frame of EnsureApplied so short Process getters
+        // (which RyuJIT inlines on first tiering) hit the freshly patched methods cleanly.
+        VerifyProcessHooks(log);
     }
 
-    private static void InstallHook(MethodInfo? target, Delegate replacement, string label, Action<string> log)
+    public static object CreateFakeProcessInfo(int pid)
+    {
+        if (s_processInfoCtor == null)
+        {
+            throw new InvalidOperationException("System.Diagnostics.ProcessInfo default constructor not found.");
+        }
+
+        object info = s_processInfoCtor.Invoke(null);
+        long mem = GetEstimatedMemoryBytes();
+
+        SetProcessInfoProp(info, "ProcessId", pid);
+        SetProcessInfoProp(info, "ProcessName", "tModLoader");
+        SetProcessInfoProp(info, "PrivateBytes", mem);
+        SetProcessInfoProp(info, "WorkingSet", mem);
+        SetProcessInfoProp(info, "WorkingSetPeak", mem);
+        SetProcessInfoProp(info, "VirtualBytes", mem);
+        SetProcessInfoProp(info, "VirtualBytesPeak", mem);
+        SetProcessInfoProp(info, "PageFileBytes", mem);
+        SetProcessInfoProp(info, "PageFileBytesPeak", mem);
+        SetProcessInfoProp(info, "PoolPagedBytes", 0L);
+        SetProcessInfoProp(info, "PoolNonPagedBytes", 0L);
+        SetProcessInfoProp(info, "BasePriority", 8);
+        SetProcessInfoProp(info, "SessionId", 0);
+        SetProcessInfoProp(info, "HandleCount", 64);
+
+        return info;
+    }
+
+    private static Dictionary<string, PropertyInfo?> BuildProcessInfoPropertyMap()
+    {
+        string[] propNames =
+        {
+            "ProcessId",
+            "ProcessName",
+            "PrivateBytes",
+            "WorkingSet",
+            "WorkingSetPeak",
+            "VirtualBytes",
+            "VirtualBytesPeak",
+            "PageFileBytes",
+            "PageFileBytesPeak",
+            "PoolPagedBytes",
+            "PoolNonPagedBytes",
+            "BasePriority",
+            "SessionId",
+            "HandleCount",
+        };
+
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        var map = new Dictionary<string, PropertyInfo?>(propNames.Length, StringComparer.Ordinal);
+        foreach (string name in propNames)
+        {
+            map[name] = s_processInfoType?.GetProperty(name, flags);
+        }
+        return map;
+    }
+
+    private static void SetProcessInfoProp(object info, string propName, object value)
+    {
+        if (s_processInfoProps.TryGetValue(propName, out PropertyInfo? prop) && prop != null)
+        {
+            prop.SetValue(info, value);
+        }
+    }
+
+    private static void InstallProcessManagerIlHooks(Action<string> log)
+    {
+        Type? pmType = typeof(Process).Assembly.GetType("System.Diagnostics.ProcessManager", throwOnError: false);
+        MethodInfo? createFakeInfo = typeof(IosPlatformCompat).GetMethod(
+            nameof(CreateFakeProcessInfo),
+            BindingFlags.Public | BindingFlags.Static,
+            binder: null,
+            new[] { typeof(int) },
+            modifiers: null);
+
+        if (pmType == null || s_processInfoType == null || s_processInfoCtor == null || createFakeInfo == null)
+        {
+            log("[Compat] Warning: Could not locate System.Diagnostics.ProcessManager/ProcessInfo metadata.");
+            return;
+        }
+
+        const BindingFlags staticFlags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+
+        // Replace throwing iOS stubs at the ProcessManager root so callers cannot bypass via inlined Process getters.
+        MethodInfo? createProcessInfo = pmType.GetMethod("CreateProcessInfo", staticFlags, null, new[] { typeof(int) }, null);
+        MethodInfo? getProcessInfo = pmType.GetMethod("GetProcessInfo", staticFlags, null, new[] { typeof(int), typeof(string), typeof(bool) }, null);
+
+        foreach ((MethodInfo? target, string label) in new[]
+        {
+            (createProcessInfo, "ProcessManager.CreateProcessInfo(int)"),
+            (getProcessInfo, "ProcessManager.GetProcessInfo(int, string, bool)"),
+        })
+        {
+            InstallIlHook(target, il =>
+            {
+                var c = new ILCursor(il);
+                c.Emit(OpCodes.Ldarg_0);
+                c.Emit(OpCodes.Call, createFakeInfo);
+                c.Emit(OpCodes.Castclass, il.Import(s_processInfoType));
+                c.Emit(OpCodes.Ret);
+            }, label, log);
+        }
+
+        MethodInfo? getProcessName = pmType
+            .GetMethods(staticFlags)
+            .FirstOrDefault(m => string.Equals(m.Name, "GetProcessName", StringComparison.Ordinal) && m.GetParameters().Length == 4);
+
+        InstallIlHook(getProcessName, il =>
+        {
+            var c = new ILCursor(il);
+            c.Emit(OpCodes.Ldstr, "tModLoader");
+            c.Emit(OpCodes.Ret);
+        }, "ProcessManager.GetProcessName(int, string, bool, ref ProcessInfo)", log);
+    }
+
+    private static void InstallProcessPropertyHooks(Action<string> log)
+    {
+        const BindingFlags instancePublic = BindingFlags.Public | BindingFlags.Instance;
+        const BindingFlags staticAll = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+
+        var hooks = new (MethodBase? Target, Delegate Detour, string Label)[]
+        {
+            (typeof(Process).GetProperty(nameof(Process.StartTime), instancePublic)?.GetGetMethod(), HookStartTime, "Process.get_StartTime"),
+            (typeof(Process).GetProperty("StartTimeCore", staticAll)?.GetGetMethod(nonPublic: true), HookStartTimeCore, "Process.get_StartTimeCore"),
+            (typeof(Process).GetProperty(nameof(Process.ProcessName), instancePublic)?.GetGetMethod(), HookProcessName, "Process.get_ProcessName"),
+            (typeof(Process).GetProperty(nameof(Process.TotalProcessorTime), instancePublic)?.GetGetMethod(), HookTotalProcessorTime, "Process.get_TotalProcessorTime"),
+            (typeof(Process).GetProperty(nameof(Process.UserProcessorTime), instancePublic)?.GetGetMethod(), HookTotalProcessorTime, "Process.get_UserProcessorTime"),
+            (typeof(Process).GetProperty(nameof(Process.PrivilegedProcessorTime), instancePublic)?.GetGetMethod(), HookPrivilegedProcessorTime, "Process.get_PrivilegedProcessorTime"),
+            (typeof(Process).GetProperty(nameof(Process.PrivateMemorySize64), instancePublic)?.GetGetMethod(), HookEstimatedMemoryBytes, "Process.get_PrivateMemorySize64"),
+            (typeof(Process).GetProperty(nameof(Process.WorkingSet64), instancePublic)?.GetGetMethod(), HookEstimatedMemoryBytes, "Process.get_WorkingSet64"),
+            (typeof(Process).GetProperty(nameof(Process.VirtualMemorySize64), instancePublic)?.GetGetMethod(), HookEstimatedMemoryBytes, "Process.get_VirtualMemorySize64"),
+            (typeof(Process).GetProperty(nameof(Process.PagedMemorySize64), instancePublic)?.GetGetMethod(), HookEstimatedMemoryBytes, "Process.get_PagedMemorySize64"),
+        };
+
+        foreach ((MethodBase? target, Delegate detour, string label) in hooks)
+        {
+            InstallHook(target, detour, label, log);
+        }
+    }
+
+    private static void InstallHook(MethodBase? target, Delegate replacement, string label, Action<string> log)
     {
         if (target == null)
         {
             log($"[Compat] Warning: Could not locate {label}");
             return;
         }
-        s_hooks.Add(new Hook(target, replacement));
+        try
+        {
+            s_hooks.Add(new Hook(target, replacement));
+        }
+        catch (Exception ex)
+        {
+            log($"[Compat] Warning: Hook failed for {label}: {ex.Message}");
+        }
+    }
+
+    private static void InstallIlHook(MethodBase? target, ILContext.Manipulator manipulator, string label, Action<string> log)
+    {
+        if (target == null)
+        {
+            log($"[Compat] Warning: Could not locate {label}");
+            return;
+        }
+        try
+        {
+            s_ilHooks.Add(new ILHook(target, manipulator));
+        }
+        catch (Exception ex)
+        {
+            log($"[Compat] Warning: ILHook failed for {label}: {ex.Message}");
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void VerifyProcessHooks(Action<string> log)
+    {
+        try
+        {
+            using var proc = Process.GetCurrentProcess();
+            proc.Refresh();
+            DateTime st = proc.StartTime;
+            string name = proc.ProcessName;
+            long privMb = proc.PrivateMemorySize64 / (1024 * 1024);
+            long wsMb = proc.WorkingSet64 / (1024 * 1024);
+            log($"[Compat] Process hooks active: pid={proc.Id} name={name} start={st:HH:mm:ss} priv={privMb}MB ws={wsMb}MB");
+        }
+        catch (Exception ex)
+        {
+            log($"[Compat] Process hook verification failed (non-fatal): {ex.Message}");
+        }
     }
 
     private static DateTime HookStartTime(Func<Process, DateTime> orig, Process self)
+        => s_startTimeLocal;
+
+    private static DateTime HookStartTimeCore(Func<DateTime> orig)
         => s_startTimeLocal;
 
     private static string HookProcessName(Func<Process, string> orig, Process self)
@@ -108,14 +265,12 @@ internal static class IosPlatformCompat
         return elapsed < TimeSpan.Zero ? TimeSpan.Zero : elapsed;
     }
 
+    private static TimeSpan HookPrivilegedProcessorTime(Func<Process, TimeSpan> orig, Process self)
+        => TimeSpan.Zero;
+
     private static long GetEstimatedMemoryBytes()
         => Math.Max(GC.GetTotalMemory(false), GC.GetGCMemoryInfo().HeapSizeBytes);
 
     private static long HookEstimatedMemoryBytes(Func<Process, long> orig, Process self)
         => GetEstimatedMemoryBytes();
-
-    private static void HookRefresh(Action<Process> orig, Process self)
-    {
-        // No-op on iOS where Darwin proc info APIs are restricted.
-    }
 }

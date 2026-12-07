@@ -64,32 +64,40 @@ public static class SteamBridge
                 s_promptCb = Marshal.GetDelegateForFunctionPointer<NativePromptDelegate>(promptFnPtr);
             }
 
-            bool firstInit = (s_steam == null);
-            if (firstInit)
+            try
             {
-                IosPlatformCompat.EnsureApplied(Log);
-                s_steam = new SteamManager(
-                    s_docsDir,
-                    Log,
-                    auth => EmitEvent("auth", auth),
-                    prog => EmitEvent("progress", new
-                    {
-                        fraction = prog.Fraction,
-                        message = prog.Message,
-                        busy = prog.Fraction < 1.0 || s_activeOpName != null,
-                        completedBytes = prog.CompletedBytes,
-                        totalBytes = prog.TotalBytes,
-                        speedMbps = prog.SpeedMbps,
-                        filesDone = prog.FilesDone,
-                        totalFiles = prog.TotalFiles,
-                    })
-                );
-                Log($"[SteamBridge] Initialized (docsDir={s_docsDir})");
-            }
+                bool firstInit = (s_steam == null);
+                if (firstInit)
+                {
+                    IosPlatformCompat.EnsureApplied(Log);
+                    s_steam = new SteamManager(
+                        s_docsDir,
+                        Log,
+                        auth => EmitEvent("auth", auth),
+                        prog => EmitEvent("progress", new
+                        {
+                            fraction = prog.Fraction,
+                            message = prog.Message,
+                            busy = prog.Fraction < 1.0 || s_activeOpName != null,
+                            completedBytes = prog.CompletedBytes,
+                            totalBytes = prog.TotalBytes,
+                            speedMbps = prog.SpeedMbps,
+                            filesDone = prog.FilesDone,
+                            totalFiles = prog.TotalFiles,
+                        })
+                    );
+                    Log($"[SteamBridge] Initialized (docsDir={s_docsDir})");
+                }
 
-            EmitStatusSnapshot();
-            EmitInstalledMods();
-            return 0;
+                EmitStatusSnapshot();
+                EmitInstalledMods();
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Log($"[SteamBridge] Initialize failed: {ex}");
+                return -1;
+            }
         }
     }
 
