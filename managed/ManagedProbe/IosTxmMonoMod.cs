@@ -362,14 +362,14 @@ internal sealed unsafe class IosTxmRuntime : IRuntime
 
     public RuntimeKind Target => RuntimeKind.CoreCLR;
 
-    public RuntimeFeature Features =>
-        RuntimeFeature.RequiresMethodIdentification |
-        RuntimeFeature.DisableInlining |
-        RuntimeFeature.PreciseGC |
-        RuntimeFeature.RequiresBodyThunkWalking |
-        RuntimeFeature.GenericSharing |
-        RuntimeFeature.HasKnownABI |
-        RuntimeFeature.RequiresCustomMethodCompile;
+    public MonoMod.Core.Platforms.RuntimeFeature Features =>
+        MonoMod.Core.Platforms.RuntimeFeature.RequiresMethodIdentification |
+        MonoMod.Core.Platforms.RuntimeFeature.DisableInlining |
+        MonoMod.Core.Platforms.RuntimeFeature.PreciseGC |
+        MonoMod.Core.Platforms.RuntimeFeature.RequiresBodyThunkWalking |
+        MonoMod.Core.Platforms.RuntimeFeature.GenericSharing |
+        MonoMod.Core.Platforms.RuntimeFeature.HasKnownABI |
+        MonoMod.Core.Platforms.RuntimeFeature.RequiresCustomMethodCompile;
 
     public Abi Abi { get; } = new Abi(
         new[]
