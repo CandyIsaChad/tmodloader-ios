@@ -23,6 +23,7 @@
 @property (nonatomic, strong) UILabel *terrariaStatusLabel;
 @property (nonatomic, strong) UIButton *downloadTerrariaButton;
 @property (nonatomic, strong) UILabel *setupModsStatusLabel;
+@property (nonatomic, strong) UIButton *launchTmlButton;
 
 /* Steam tab controls */
 @property (nonatomic, strong) UILabel *steamAuthLabel;
@@ -54,14 +55,19 @@
 
 @property (nonatomic, assign) BOOL loggedOn;
 @property (nonatomic, assign) BOOL isBusy;
+@property (nonatomic, assign) BOOL tmlReady;
+@property (nonatomic, assign) BOOL terrariaReady;
 
 - (void)handleManagedEvent:(NSString *)eventType payload:(NSDictionary *)payload;
 - (void)presentPromptWithTitle:(NSString *)title message:(NSString *)message requestId:(int)requestId;
 - (void)handleBootFinished:(BOOL)ok;
 @end
 
+typedef void (*steam_ui_launch_cb)(void);
+
 static __weak TMLSteamManagerViewController *g_activeSteamVC = nil;
 static CIContext *g_ciContext = nil;
+static steam_ui_launch_cb g_launch_cb = NULL;
 
 static void send_steam_json_command(NSString *cmd, NSDictionary *args) {
     NSError *err = nil;
@@ -402,8 +408,16 @@ static void on_steam_boot_done(bool ok) {
                                             button:goWorkshopBtn];
     self.setupModsStatusLabel = modsLbl;
 
+    self.launchTmlButton = [self makeButtonWithTitle:@"Launch tModLoader 1.4.5"
+                                               color:[UIColor colorWithRed:0.12 green:0.68 blue:0.34 alpha:1.0]
+                                              action:@selector(handleLaunchTmlButton)];
+    self.launchTmlButton.titleLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightBold];
+    self.launchTmlButton.enabled = NO;
+    self.launchTmlButton.alpha = 0.45;
+    [self.launchTmlButton.heightAnchor constraintEqualToConstant:46.0].active = YES;
+
     UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[
-        coreCard, steamCard, tmlCard, terrCard, modsCard
+        coreCard, steamCard, tmlCard, terrCard, modsCard, self.launchTmlButton
     ]];
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     stack.axis = UILayoutConstraintAxisVertical;
@@ -749,6 +763,22 @@ static void on_steam_boot_done(bool ok) {
     send_steam_json_command(@"download_tml", @{});
 }
 
+- (void)updateLaunchButtonState {
+    BOOL ready = self.tmlReady && self.terrariaReady;
+    self.launchTmlButton.enabled = ready;
+    self.launchTmlButton.alpha = ready ? 1.0 : 0.45;
+}
+
+- (void)handleLaunchTmlButton {
+    steam_ui_launch_cb cb = g_launch_cb;
+    coreclr_host_set_steam_callbacks(NULL, NULL);
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (cb) {
+            cb();
+        }
+    }];
+}
+
 - (void)handleDownloadTerraria {
     if (!self.loggedOn) {
         [self appendLog:@"[TERRARIA] Please sign in to Steam first."];
@@ -836,6 +866,7 @@ static void on_steam_boot_done(bool ok) {
         }
         if (tml) {
             BOOL installed = [tml[@"installed"] boolValue];
+            self.tmlReady = installed;
             NSString *tag = [tml[@"tag"] isKindOfClass:[NSString class]] ? tml[@"tag"] : @"";
             if (installed) {
                 self.tmlStatusLabel.text = [NSString stringWithFormat:@"Installed (%@)", tag.length > 0 ? tag : @"ready"];
@@ -847,6 +878,7 @@ static void on_steam_boot_done(bool ok) {
         }
         if (terraria) {
             BOOL installed = [terraria[@"installed"] boolValue];
+            self.terrariaReady = installed;
             if (installed) {
                 NSInteger files = [terraria[@"fileCount"] integerValue];
                 double mib = [terraria[@"totalBytes"] doubleValue] / (1024.0 * 1024.0);
@@ -857,6 +889,7 @@ static void on_steam_boot_done(bool ok) {
                 self.terrariaStatusLabel.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
             }
         }
+        [self updateLaunchButtonState];
         if ([modCount isKindOfClass:[NSNumber class]]) {
             self.setupModsStatusLabel.text = [NSString stringWithFormat:@"%ld .tmod file(s) installed", (long)modCount.integerValue];
         }
@@ -1153,5 +1186,24 @@ void steam_ui_present(void *ui_window_ptr) {
         presentBlock();
     } else {
         dispatch_async(dispatch_get_main_queue(), presentBlock);
+    }
+}
+
+void steam_ui_set_launch_callback(void (*on_launch_tml)(void)) {
+    g_launch_cb = on_launch_tml;
+}
+
+void steam_ui_dismiss(void) {
+    dispatch_block_t dismissBlock = ^{
+        TMLSteamManagerViewController *vc = g_activeSteamVC;
+        if (vc) {
+            coreclr_host_set_steam_callbacks(NULL, NULL);
+            [vc dismissViewControllerAnimated:NO completion:nil];
+        }
+    };
+    if ([NSThread isMainThread]) {
+        dismissBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), dismissBlock);
     }
 }

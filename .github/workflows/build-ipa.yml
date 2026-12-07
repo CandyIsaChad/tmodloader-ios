@@ -21,14 +21,14 @@ jobs:
       - name: Install build tools
         run: brew install cmake ninja xcodegen
 
-      - name: Cache iOS static dependencies
+      - name: Cache iOS native dependencies
         id: cache-deps
         uses: actions/cache@v4
         with:
           path: deps-ios/install
-          key: ios-deps-sdl3-3.4.22-fna3d-05bf025e-${{ hashFiles('scripts/build-deps-ios.sh') }}
+          key: ios-deps-sdl3-sdl2compat-fna3d-faudio-v1-${{ hashFiles('scripts/build-deps-ios.sh') }}
 
-      - name: Build SDL3 and FNA3D for ios-arm64
+      - name: Build SDL3, sdl2-compat, FNA3D, and FAudio for ios-arm64
         if: steps.cache-deps.outputs.cache-hit != 'true'
         run: bash scripts/build-deps-ios.sh
 
@@ -79,6 +79,10 @@ jobs:
 
           APP_DIR="Payload/tModLoaderProbe.app"
           mkdir -p "$APP_DIR/Frameworks" "$APP_DIR/dotnet/plugins"
+
+          for gamelib in libSDL3.dylib libSDL2.dylib libFNA3D.dylib libFAudio.dylib; do
+            cp "deps-ios/install/lib/$gamelib" "$APP_DIR/Frameworks/"
+          done
 
           for lib in \
             libcoreclr.dylib \

@@ -26,42 +26,74 @@ internal static class IosPlatformCompat
 
             IosTxmMonoMod.EnsureInitialized(log);
 
-            InstallGetterHook(
+            InstallHook(
                 typeof(Process).GetProperty(nameof(Process.StartTime), BindingFlags.Public | BindingFlags.Instance)?.GetGetMethod(),
                 HookStartTime,
                 "Process.get_StartTime",
                 log
             );
-            InstallGetterHook(
+            InstallHook(
                 typeof(Process).GetProperty(nameof(Process.ProcessName), BindingFlags.Public | BindingFlags.Instance)?.GetGetMethod(),
                 HookProcessName,
                 "Process.get_ProcessName",
                 log
             );
-            InstallGetterHook(
+            InstallHook(
                 typeof(Process).GetProperty(nameof(Process.TotalProcessorTime), BindingFlags.Public | BindingFlags.Instance)?.GetGetMethod(),
                 HookTotalProcessorTime,
                 "Process.get_TotalProcessorTime",
                 log
             );
+            InstallHook(
+                typeof(Process).GetProperty(nameof(Process.PrivateMemorySize64), BindingFlags.Public | BindingFlags.Instance)?.GetGetMethod(),
+                HookEstimatedMemoryBytes,
+                "Process.get_PrivateMemorySize64",
+                log
+            );
+            InstallHook(
+                typeof(Process).GetProperty(nameof(Process.WorkingSet64), BindingFlags.Public | BindingFlags.Instance)?.GetGetMethod(),
+                HookEstimatedMemoryBytes,
+                "Process.get_WorkingSet64",
+                log
+            );
+            InstallHook(
+                typeof(Process).GetProperty(nameof(Process.VirtualMemorySize64), BindingFlags.Public | BindingFlags.Instance)?.GetGetMethod(),
+                HookEstimatedMemoryBytes,
+                "Process.get_VirtualMemorySize64",
+                log
+            );
+            InstallHook(
+                typeof(Process).GetProperty(nameof(Process.PagedMemorySize64), BindingFlags.Public | BindingFlags.Instance)?.GetGetMethod(),
+                HookEstimatedMemoryBytes,
+                "Process.get_PagedMemorySize64",
+                log
+            );
+            InstallHook(
+                typeof(Process).GetMethod(nameof(Process.Refresh), BindingFlags.Public | BindingFlags.Instance, Type.EmptyTypes),
+                HookRefresh,
+                "Process.Refresh",
+                log
+            );
 
             using var proc = Process.GetCurrentProcess();
+            proc.Refresh();
             DateTime st = proc.StartTime;
             string name = proc.ProcessName;
-            log($"[Compat] Process hooks active: pid={proc.Id} name={name} start={st:HH:mm:ss}");
+            long memMb = proc.PrivateMemorySize64 / (1024 * 1024);
+            log($"[Compat] Process hooks active: pid={proc.Id} name={name} start={st:HH:mm:ss} mem={memMb}MB");
 
             s_applied = true;
         }
     }
 
-    private static void InstallGetterHook(MethodInfo? getter, Delegate replacement, string label, Action<string> log)
+    private static void InstallHook(MethodInfo? target, Delegate replacement, string label, Action<string> log)
     {
-        if (getter == null)
+        if (target == null)
         {
             log($"[Compat] Warning: Could not locate {label}");
             return;
         }
-        s_hooks.Add(new Hook(getter, replacement));
+        s_hooks.Add(new Hook(target, replacement));
     }
 
     private static DateTime HookStartTime(Func<Process, DateTime> orig, Process self)
@@ -74,5 +106,16 @@ internal static class IosPlatformCompat
     {
         TimeSpan elapsed = DateTime.UtcNow - s_startTimeUtc;
         return elapsed < TimeSpan.Zero ? TimeSpan.Zero : elapsed;
+    }
+
+    private static long GetEstimatedMemoryBytes()
+        => Math.Max(GC.GetTotalMemory(false), GC.GetGCMemoryInfo().HeapSizeBytes);
+
+    private static long HookEstimatedMemoryBytes(Func<Process, long> orig, Process self)
+        => GetEstimatedMemoryBytes();
+
+    private static void HookRefresh(Action<Process> orig, Process self)
+    {
+        // No-op on iOS where Darwin proc info APIs are restricted.
     }
 }

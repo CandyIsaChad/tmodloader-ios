@@ -18,6 +18,9 @@ void coreclr_host_set_steam_callbacks(coreclr_steam_event_cb on_event, coreclr_s
 void coreclr_host_boot_and_init_steam_async(void (*on_done)(bool ok));
 void coreclr_host_steam_command(const char *cmd, const char *json_args);
 
+void coreclr_host_prepare_tml_async(void (*on_done)(bool ok));
+int coreclr_host_run_tml_on_main_thread(void);
+
 #ifdef __cplusplus
 }
 #endif

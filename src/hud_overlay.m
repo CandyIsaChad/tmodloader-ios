@@ -20,6 +20,7 @@
 @property (nonatomic, assign) hud_action_cb onBootCoreClr;
 @property (nonatomic, assign) hud_action_cb onTestMonoMod;
 @property (nonatomic, assign) hud_action_cb onOpenSteamUi;
+@property (nonatomic, assign) hud_action_cb onLaunchTml;
 @end
 
 static TMLHudController *g_hud = nil;
@@ -64,7 +65,7 @@ static NSMutableArray<NSString *> *g_pendingLogs = nil;
 
     self.titleLabel = [[UILabel alloc] init];
     self.titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    self.titleLabel.text = @"tModLoader iOS (M3A: CoreCLR + MonoMod + SteamKit2)";
+    self.titleLabel.text = @"tModLoader iOS (M3B: CoreCLR + MonoMod + FNA/Metal)";
     self.titleLabel.textColor = [UIColor colorWithRed:0.45 green:0.88 blue:1.0 alpha:1.0];
     self.titleLabel.font = [UIFont monospacedSystemFontOfSize:15.0 weight:UIFontWeightBold];
     [self.panelView addSubview:self.titleLabel];
@@ -77,6 +78,9 @@ static NSMutableArray<NSString *> *g_pendingLogs = nil;
     self.statusLabel.numberOfLines = 2;
     [self.panelView addSubview:self.statusLabel];
 
+    UIButton *btnLaunchTml = [self makeButtonWithTitle:@"Launch tML"
+                                                 color:[UIColor colorWithRed:0.12 green:0.65 blue:0.32 alpha:1.0]
+                                                action:@selector(handleLaunchTml)];
     UIButton *btnSteam = [self makeButtonWithTitle:@"Steam & Mods"
                                              color:[UIColor colorWithRed:0.10 green:0.56 blue:0.52 alpha:1.0]
                                             action:@selector(handleOpenSteamUi)];
@@ -106,7 +110,7 @@ static NSMutableArray<NSString *> *g_pendingLogs = nil;
                                            action:@selector(handleHide)];
 
     UIStackView *buttonsRow1 = [[UIStackView alloc] initWithArrangedSubviews:@[
-        btnSteam, btnBootClr, btnMonoMod, btnJit26
+        btnLaunchTml, btnSteam, btnBootClr, btnMonoMod, btnJit26
     ]];
     buttonsRow1.translatesAutoresizingMaskIntoConstraints = NO;
     buttonsRow1.axis = UILayoutConstraintAxisHorizontal;
@@ -212,6 +216,12 @@ static NSMutableArray<NSString *> *g_pendingLogs = nil;
     }
 }
 
+- (void)handleLaunchTml {
+    if (self.onLaunchTml) {
+        self.onLaunchTml();
+    }
+}
+
 - (void)handleAttachStikDebug {
     NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"com.tmodloaderios.probe";
     int pid = (int)getpid();
@@ -296,7 +306,8 @@ void hud_attach_to_uikit_window(
     hud_action_cb on_jit26,
     hud_action_cb on_boot_coreclr,
     hud_action_cb on_test_monomod,
-    hud_action_cb on_open_steam_ui
+    hud_action_cb on_open_steam_ui,
+    hud_action_cb on_launch_tml
 ) {
     if (!ui_window_ptr) {
         return;
@@ -310,6 +321,7 @@ void hud_attach_to_uikit_window(
         g_hud.onBootCoreClr = on_boot_coreclr;
         g_hud.onTestMonoMod = on_test_monomod;
         g_hud.onOpenSteamUi = on_open_steam_ui;
+        g_hud.onLaunchTml = on_launch_tml;
         [g_hud attachToWindow:window];
 
         NSArray<NSString *> *pending = nil;
@@ -327,6 +339,23 @@ void hud_attach_to_uikit_window(
         setup();
     } else {
         dispatch_sync(dispatch_get_main_queue(), setup);
+    }
+}
+
+void hud_detach(void) {
+    dispatch_block_t teardown = ^{
+        if (!g_hud) {
+            return;
+        }
+        [g_hud.panelView removeFromSuperview];
+        [g_hud.showButton removeFromSuperview];
+        [g_hud.cursorDot removeFromSuperview];
+        g_hud = nil;
+    };
+    if ([NSThread isMainThread]) {
+        teardown();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), teardown);
     }
 }
 

@@ -33,7 +33,6 @@ targets:
           - "$(inherited)"
           - "-ObjC"
           - "-lFNA3D"
-          - "-lmojoshader"
           - "-lSDL3"
           - "-Wl,-export_dynamic"
           - "-Wl,-u,_tml_txm_get_pool_info"

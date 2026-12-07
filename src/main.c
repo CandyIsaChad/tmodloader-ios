@@ -9,6 +9,7 @@
 #include "steam_ui.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -18,6 +19,8 @@ static FNA3D_Device *g_device = NULL;
 static SDL_Window *g_window = NULL;
 static SDL_Gamepad *g_gamepad = NULL;
 static void *g_ui_window = NULL;
+static atomic_bool g_launch_tml_requested = false;
+static atomic_bool g_launch_tml_preparing = false;
 
 static void fna_log_info(const char *msg) {
     char buf[512];
@@ -157,6 +160,26 @@ static void on_open_steam_ui_clicked(void) {
     steam_ui_present(g_ui_window);
 }
 
+static void on_tml_prepared(bool ok) {
+    atomic_store(&g_launch_tml_preparing, false);
+    if (ok) {
+        hud_log("[TML] Prepared! Transitioning UIKit main thread to tModLoader 1.4.5...");
+        atomic_store(&g_launch_tml_requested, true);
+    } else {
+        hud_log("[TML] Prepare failed. Check log / StikDebug JIT / Steam & Mods setup.");
+    }
+}
+
+static void on_launch_tml_clicked(void) {
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&g_launch_tml_preparing, &expected, true)) {
+        hud_log("[TML] tModLoader preparation already in progress...");
+        return;
+    }
+    hud_log("[TML] Preparing tModLoader 1.4.5 on 8 MiB worker thread...");
+    coreclr_host_prepare_tml_async(on_tml_prepared);
+}
+
 static void open_first_available_gamepad(void) {
     if (g_gamepad) {
         return;
@@ -249,8 +272,10 @@ int main(int argc, char *argv[]) {
         on_jit26_clicked,
         coreclr_host_boot_async,
         coreclr_host_test_monomod_async,
-        on_open_steam_ui_clicked
+        on_open_steam_ui_clicked,
+        on_launch_tml_clicked
     );
+    steam_ui_set_launch_callback(on_launch_tml_clicked);
 
     if (!g_device) {
         char err_buf[256];
@@ -270,6 +295,7 @@ int main(int argc, char *argv[]) {
     }
 
     bool running = true;
+    bool launch_tml = false;
     Uint64 last_fps_tick = SDL_GetTicks();
     Uint64 last_hud_tick = last_fps_tick;
     Uint32 frames = 0;
@@ -389,17 +415,46 @@ int main(int argc, char *argv[]) {
             }
             hud_update_gamepad_status(status, smooth_lx, smooth_ly, any_face);
         }
+
+        if (atomic_load(&g_launch_tml_requested)) {
+            launch_tml = true;
+            running = false;
+            break;
+        }
     }
 
     if (g_gamepad) {
         SDL_CloseGamepad(g_gamepad);
+        g_gamepad = NULL;
     }
     if (g_device) {
         FNA3D_DestroyDevice(g_device);
+        g_device = NULL;
     }
     if (g_window) {
         SDL_DestroyWindow(g_window);
+        g_window = NULL;
     }
+
+    if (launch_tml) {
+        steam_ui_dismiss();
+        hud_detach();
+
+        SDL_QuitSubSystem(SDL_INIT_GAMEPAD | SDL_INIT_VIDEO | SDL_INIT_EVENTS);
+
+        SDL_SetHint("FNA3D_FORCE_DRIVER", "Metal");
+        SDL_SetHint(SDL_HINT_GPU_DRIVER, "metal");
+        SDL_SetHint("SDL_IOS_HIDE_HOME_INDICATOR", "1");
+
+        crash_trace_step("[TML] Handing UIKit main thread to tModLoader 1.4.5...");
+        int rc = coreclr_host_run_tml_on_main_thread();
+        char msg[128];
+        snprintf(msg, sizeof(msg), "[TML] tModLoader 1.4.5 exited with code %d.", rc);
+        crash_trace_step(msg);
+        SDL_Quit();
+        return rc;
+    }
+
     SDL_Quit();
     return 0;
 }

@@ -38,20 +38,27 @@ typedef int (*managed_run_core_tests_fn)(void *log_fn_ptr, const char *plugins_d
 typedef int (*managed_run_monomod_test_fn)(void *log_fn_ptr);
 typedef int (*managed_steam_init_fn)(const char *docs_dir, void *log_fn_ptr, void *event_fn_ptr, void *prompt_fn_ptr);
 typedef int (*managed_steam_dispatch_fn)(const char *cmd_name, const char *json_args);
+typedef int (*managed_tml_prepare_fn)(const char *docs_dir, const char *frameworks_dir, void *log_fn_ptr);
+typedef int (*managed_tml_run_fn)(void);
 
 typedef void (*steam_boot_done_cb)(bool ok);
+typedef void (*tml_prepare_done_cb)(bool ok);
 
 static atomic_bool g_clr_busy = false;
 static bool g_clr_initialized = false;
 static bool g_steam_initialized = false;
+static bool g_tml_prepared = false;
 static void *g_clr_lib = NULL;
 static void *g_host_handle = NULL;
 static unsigned int g_domain_id = 0;
 static coreclr_create_delegate_fn g_create_delegate = NULL;
 static NSString *g_plugins_dir = nil;
+static NSString *g_frameworks_dir = nil;
 
 static managed_steam_init_fn g_steam_init = NULL;
 static managed_steam_dispatch_fn g_steam_dispatch = NULL;
+static managed_tml_prepare_fn g_tml_prepare = NULL;
+static managed_tml_run_fn g_tml_run = NULL;
 static coreclr_steam_event_cb g_steam_event_cb = NULL;
 static coreclr_steam_prompt_cb g_steam_prompt_cb = NULL;
 
@@ -157,30 +164,40 @@ static bool ensure_coreclr_booted(void) {
     crash_trace_reset();
     crash_trace_capture_stdio();
 
-    const size_t total_pool = 64u * 1024u * 1024u;
-    const size_t clr_pool = 56u * 1024u * 1024u;
-    const size_t tramp_pool = total_pool - clr_pool;
+    size_t total_pool = 128u * 1024u * 1024u;
+    size_t clr_pool = 112u * 1024u * 1024u;
+    size_t tramp_pool = total_pool - clr_pool;
 
     void *rx = NULL;
     void *rw = NULL;
     double ms = 0.0;
     char err_buf[512];
 
-    crash_trace_step("[STEP 1] Acquiring 64 MiB TXM JIT pool via JIT26 + vm_remap...");
+    crash_trace_step("[STEP 1] Acquiring 128 MiB TXM JIT pool via JIT26 + vm_remap...");
     if (!jit_txm_acquire_pool(total_pool, &rx, &rw, &ms, err_buf, sizeof(err_buf))) {
         crash_trace_step(err_buf);
-        crash_trace_step("[CLR] Hint: If you ran 'Test JIT26' earlier, it detached StikDebug. Tap 'Attach StikDebug' first.");
-        return false;
+        crash_trace_step("[STEP 1b] 128 MiB pool failed; falling back to 64 MiB TXM JIT pool...");
+        total_pool = 64u * 1024u * 1024u;
+        clr_pool = 56u * 1024u * 1024u;
+        tramp_pool = total_pool - clr_pool;
+        if (!jit_txm_acquire_pool(total_pool, &rx, &rw, &ms, err_buf, sizeof(err_buf))) {
+            crash_trace_step(err_buf);
+            crash_trace_step("[CLR] Hint: If you ran 'Test JIT26' earlier, it detached StikDebug. Tap 'Attach StikDebug' first.");
+            return false;
+        }
     }
 
     crash_trace_set_txm_range(rx, rw, total_pool);
     snprintf(
         msg,
         sizeof(msg),
-        "[STEP 2] Acquired 64 MiB TXM pool in %.1f ms (rx=%p rw=%p; 56 MiB CLR / 8 MiB tramp)",
+        "[STEP 2] Acquired %zu MiB TXM pool in %.1f ms (rx=%p rw=%p; %zu MiB CLR / %zu MiB tramp)",
+        total_pool / (1024u * 1024u),
         ms,
         rx,
-        rw
+        rw,
+        clr_pool / (1024u * 1024u),
+        tramp_pool / (1024u * 1024u)
     );
     crash_trace_step(msg);
 
@@ -190,6 +207,7 @@ static bool ensure_coreclr_booted(void) {
     NSString *frameworksDir = bundle.privateFrameworksPath ?: [bundle.bundlePath stringByAppendingPathComponent:@"Frameworks"];
     NSString *resourceDir = bundle.resourcePath ?: bundle.bundlePath;
     NSString *dotnetDir = [resourceDir stringByAppendingPathComponent:@"dotnet"];
+    g_frameworks_dir = frameworksDir;
     g_plugins_dir = [dotnetDir stringByAppendingPathComponent:@"plugins"];
 
     NSString *coreclrPath = [frameworksDir stringByAppendingPathComponent:@"libcoreclr.dylib"];
@@ -460,6 +478,88 @@ static void *boot_and_init_steam_worker(void *arg) {
     return NULL;
 }
 
+static bool ensure_tml_host_prepared(void) {
+    if (!g_clr_initialized || !g_create_delegate) {
+        return false;
+    }
+    if (g_tml_prepared && g_tml_run) {
+        return true;
+    }
+
+    char msg[256];
+    if (!g_tml_prepare) {
+        void *prepPtr = NULL;
+        int hr = g_create_delegate(
+            g_host_handle,
+            g_domain_id,
+            "ManagedProbe",
+            "ManagedProbe.TmlIosHost",
+            "Prepare",
+            &prepPtr
+        );
+        if (hr < 0 || !prepPtr) {
+            snprintf(msg, sizeof(msg), "[TmlHost] create_delegate(Prepare) failed: hr=0x%08x", (unsigned)hr);
+            crash_trace_step(msg);
+            return false;
+        }
+        g_tml_prepare = (managed_tml_prepare_fn)prepPtr;
+    }
+
+    if (!g_tml_run) {
+        void *runPtr = NULL;
+        int hr = g_create_delegate(
+            g_host_handle,
+            g_domain_id,
+            "ManagedProbe",
+            "ManagedProbe.TmlIosHost",
+            "RunOnMainThread",
+            &runPtr
+        );
+        if (hr < 0 || !runPtr) {
+            snprintf(msg, sizeof(msg), "[TmlHost] create_delegate(RunOnMainThread) failed: hr=0x%08x", (unsigned)hr);
+            crash_trace_step(msg);
+            return false;
+        }
+        g_tml_run = (managed_tml_run_fn)runPtr;
+    }
+
+    char os_ver[64];
+    char docs_dir[1024];
+    hud_get_ios_info(os_ver, sizeof(os_ver), docs_dir, sizeof(docs_dir));
+
+    int rc = g_tml_prepare(
+        docs_dir,
+        g_frameworks_dir.UTF8String ?: "",
+        (void *)&managed_trace_log
+    );
+    if (rc != 0) {
+        snprintf(msg, sizeof(msg), "[TmlHost] Prepare returned %d", rc);
+        crash_trace_step(msg);
+        return false;
+    }
+
+    g_tml_prepared = true;
+    return true;
+}
+
+static void *prepare_tml_worker(void *arg) {
+    tml_prepare_done_cb done_cb = (tml_prepare_done_cb)arg;
+    bool ok = false;
+    @autoreleasepool {
+        if (ensure_coreclr_booted()) {
+            ok = ensure_tml_host_prepared();
+        }
+    }
+
+    atomic_store(&g_clr_busy, false);
+    if (done_cb) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            done_cb(ok);
+        });
+    }
+    return NULL;
+}
+
 bool coreclr_host_is_ready(void) {
     return g_clr_initialized;
 }
@@ -545,6 +645,46 @@ void coreclr_host_steam_command(const char *cmd, const char *json_args) {
             dispatchFn(cmdCopy.UTF8String, argsCopy.UTF8String);
         }
     });
+}
+
+void coreclr_host_prepare_tml_async(void (*on_done)(bool ok)) {
+    if (g_clr_initialized && g_tml_prepared && g_tml_run) {
+        if (on_done) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                on_done(true);
+            });
+        }
+        return;
+    }
+
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&g_clr_busy, &expected, true)) {
+        hud_log("[TML] CoreCLR worker is busy; wait for active task to finish.");
+        if (on_done) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                on_done(false);
+            });
+        }
+        return;
+    }
+
+    if (!spawn_8mb_thread(prepare_tml_worker, (void *)on_done)) {
+        atomic_store(&g_clr_busy, false);
+        hud_log("[TML] Failed to spawn 8 MiB tModLoader prepare thread.");
+        if (on_done) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                on_done(false);
+            });
+        }
+    }
+}
+
+int coreclr_host_run_tml_on_main_thread(void) {
+    if (!g_clr_initialized || !g_tml_prepared || !g_tml_run) {
+        crash_trace_step("[TML] ERROR: coreclr_host_run_tml_on_main_thread called before prepare.");
+        return -1;
+    }
+    return g_tml_run();
 }
 
 __attribute__((used, visibility("default")))

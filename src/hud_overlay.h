@@ -17,9 +17,11 @@ void hud_attach_to_uikit_window(
     hud_action_cb on_jit26,
     hud_action_cb on_boot_coreclr,
     hud_action_cb on_test_monomod,
-    hud_action_cb on_open_steam_ui
+    hud_action_cb on_open_steam_ui,
+    hud_action_cb on_launch_tml
 );
 
+void hud_detach(void);
 void hud_log(const char *line);
 void hud_update_gamepad_status(const char *status_line, float norm_x, float norm_y, bool pressed);
 void hud_get_ios_info(char *os_ver, size_t os_len, char *docs_dir, size_t docs_len);
