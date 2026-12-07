@@ -16,7 +16,8 @@ void hud_attach_to_uikit_window(
     hud_action_cb on_map_jit,
     hud_action_cb on_jit26,
     hud_action_cb on_boot_coreclr,
-    hud_action_cb on_test_monomod
+    hud_action_cb on_test_monomod,
+    hud_action_cb on_open_steam_ui
 );
 
 void hud_log(const char *line);

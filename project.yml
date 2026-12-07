@@ -53,6 +53,7 @@ targets:
       - sdk: CoreBluetooth.framework
       - sdk: CoreGraphics.framework
       - sdk: CoreHaptics.framework
+      - sdk: CoreImage.framework
       - sdk: CoreMedia.framework
       - sdk: CoreMotion.framework
       - sdk: CoreVideo.framework

@@ -6,6 +6,7 @@
 #include "crash_trace.h"
 #include "hud_overlay.h"
 #include "jit_probe.h"
+#include "steam_ui.h"
 
 #include <math.h>
 #include <stdbool.h>
@@ -16,6 +17,7 @@
 static FNA3D_Device *g_device = NULL;
 static SDL_Window *g_window = NULL;
 static SDL_Gamepad *g_gamepad = NULL;
+static void *g_ui_window = NULL;
 
 static void fna_log_info(const char *msg) {
     char buf[512];
@@ -151,6 +153,10 @@ static void on_jit26_clicked(void) {
     hud_log(res);
 }
 
+static void on_open_steam_ui_clicked(void) {
+    steam_ui_present(g_ui_window);
+}
+
 static void open_first_available_gamepad(void) {
     if (g_gamepad) {
         return;
@@ -235,13 +241,15 @@ int main(int argc, char *argv[]) {
         SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER,
         NULL
     );
+    g_ui_window = ui_window;
     hud_attach_to_uikit_window(
         ui_window,
         on_refresh_clicked,
         on_map_jit_clicked,
         on_jit26_clicked,
         coreclr_host_boot_async,
-        coreclr_host_test_monomod_async
+        coreclr_host_test_monomod_async,
+        on_open_steam_ui_clicked
     );
 
     if (!g_device) {
@@ -354,7 +362,7 @@ int main(int argc, char *argv[]) {
             last_fps_tick = now;
         }
 
-        if (now - last_hud_tick >= 16) {
+        if (now - last_hud_tick >= 8) {
             last_hud_tick = now;
             char status[256];
             if (g_gamepad) {

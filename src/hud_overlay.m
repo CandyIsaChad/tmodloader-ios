@@ -19,6 +19,7 @@
 @property (nonatomic, assign) hud_action_cb onJit26;
 @property (nonatomic, assign) hud_action_cb onBootCoreClr;
 @property (nonatomic, assign) hud_action_cb onTestMonoMod;
+@property (nonatomic, assign) hud_action_cb onOpenSteamUi;
 @end
 
 static TMLHudController *g_hud = nil;
@@ -63,7 +64,7 @@ static NSMutableArray<NSString *> *g_pendingLogs = nil;
 
     self.titleLabel = [[UILabel alloc] init];
     self.titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    self.titleLabel.text = @"tModLoader iOS Probe (M2: CoreCLR RyuJIT + MonoMod + FNA3D)";
+    self.titleLabel.text = @"tModLoader iOS (M3A: CoreCLR + MonoMod + SteamKit2)";
     self.titleLabel.textColor = [UIColor colorWithRed:0.45 green:0.88 blue:1.0 alpha:1.0];
     self.titleLabel.font = [UIFont monospacedSystemFontOfSize:15.0 weight:UIFontWeightBold];
     [self.panelView addSubview:self.titleLabel];
@@ -76,6 +77,9 @@ static NSMutableArray<NSString *> *g_pendingLogs = nil;
     self.statusLabel.numberOfLines = 2;
     [self.panelView addSubview:self.statusLabel];
 
+    UIButton *btnSteam = [self makeButtonWithTitle:@"Steam & Mods"
+                                             color:[UIColor colorWithRed:0.10 green:0.56 blue:0.52 alpha:1.0]
+                                            action:@selector(handleOpenSteamUi)];
     UIButton *btnRefresh = [self makeButtonWithTitle:@"Refresh"
                                                color:[UIColor colorWithRed:0.20 green:0.35 blue:0.55 alpha:1.0]
                                               action:@selector(handleRefresh)];
@@ -102,7 +106,7 @@ static NSMutableArray<NSString *> *g_pendingLogs = nil;
                                            action:@selector(handleHide)];
 
     UIStackView *buttonsRow1 = [[UIStackView alloc] initWithArrangedSubviews:@[
-        btnRefresh, btnJit26, btnBootClr, btnMonoMod
+        btnSteam, btnBootClr, btnMonoMod, btnJit26
     ]];
     buttonsRow1.translatesAutoresizingMaskIntoConstraints = NO;
     buttonsRow1.axis = UILayoutConstraintAxisHorizontal;
@@ -110,7 +114,7 @@ static NSMutableArray<NSString *> *g_pendingLogs = nil;
     buttonsRow1.distribution = UIStackViewDistributionFillProportionally;
 
     UIStackView *buttonsRow2 = [[UIStackView alloc] initWithArrangedSubviews:@[
-        btnAttach, btnMapJit, btnCopy, btnHide
+        btnAttach, btnRefresh, btnMapJit, btnCopy, btnHide
     ]];
     buttonsRow2.translatesAutoresizingMaskIntoConstraints = NO;
     buttonsRow2.axis = UILayoutConstraintAxisHorizontal;
@@ -202,6 +206,12 @@ static NSMutableArray<NSString *> *g_pendingLogs = nil;
     }
 }
 
+- (void)handleOpenSteamUi {
+    if (self.onOpenSteamUi) {
+        self.onOpenSteamUi();
+    }
+}
+
 - (void)handleAttachStikDebug {
     NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"com.tmodloaderios.probe";
     int pid = (int)getpid();
@@ -285,7 +295,8 @@ void hud_attach_to_uikit_window(
     hud_action_cb on_map_jit,
     hud_action_cb on_jit26,
     hud_action_cb on_boot_coreclr,
-    hud_action_cb on_test_monomod
+    hud_action_cb on_test_monomod,
+    hud_action_cb on_open_steam_ui
 ) {
     if (!ui_window_ptr) {
         return;
@@ -298,6 +309,7 @@ void hud_attach_to_uikit_window(
         g_hud.onJit26 = on_jit26;
         g_hud.onBootCoreClr = on_boot_coreclr;
         g_hud.onTestMonoMod = on_test_monomod;
+        g_hud.onOpenSteamUi = on_open_steam_ui;
         [g_hud attachToWindow:window];
 
         NSArray<NSString *> *pending = nil;

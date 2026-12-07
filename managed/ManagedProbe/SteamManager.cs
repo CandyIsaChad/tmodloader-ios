@@ -1,0 +1,1930 @@
+using System.Buffers;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using SteamKit2;
+using SteamKit2.Authentication;
+using SteamKit2.CDN;
+using SteamKit2.Internal;
+
+namespace ManagedProbe;
+
+internal sealed record SteamAuthStatus(
+    bool Connected,
+    bool LoggedOn,
+    string? AccountName,
+    string? SteamId,
+    string StateText
+);
+
+internal sealed record TerrariaInstallStatus(
+    bool Installed,
+    uint DepotId,
+    ulong ManifestId,
+    int FileCount,
+    long TotalBytes,
+    string ContentDir,
+    string? DownloadedAtUtc
+);
+
+internal sealed record WorkshopSearchResultDto(
+    string Id,
+    string Title,
+    uint Subscriptions,
+    long FileSize,
+    uint TimeUpdated,
+    string ShortDescription
+);
+
+internal sealed record InstalledModDto(
+    string FileName,
+    long SizeBytes,
+    string? WorkshopId,
+    string? Title,
+    string? ModVersionFolder,
+    string? UpdatedAtUtc
+);
+
+internal sealed record DownloadProgressDto(
+    double Fraction,
+    string Message,
+    long CompletedBytes,
+    long TotalBytes,
+    double SpeedMbps,
+    int FilesDone,
+    int TotalFiles
+);
+
+internal sealed class SteamSessionData
+{
+    public string? AccountName { get; set; }
+    public string? RefreshToken { get; set; }
+    public string? GuardData { get; set; }
+}
+
+internal sealed class TerrariaInstallMeta
+{
+    public uint DepotId { get; set; }
+    public ulong ManifestId { get; set; }
+    public int FileCount { get; set; }
+    public long TotalBytes { get; set; }
+    public string DownloadedAtUtc { get; set; } = string.Empty;
+}
+
+internal sealed class InstalledModMeta
+{
+    public string FileName { get; set; } = string.Empty;
+    public string? WorkshopId { get; set; }
+    public string? Title { get; set; }
+    public string? ModVersionFolder { get; set; }
+    public long SizeBytes { get; set; }
+    public string? UpdatedAtUtc { get; set; }
+}
+
+internal sealed partial class SteamManager
+{
+    public const uint TerrariaAppId = 105600u;
+    public const uint TmlAppId = 1281930u;
+
+    private static readonly JsonSerializerOptions s_jsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+        WriteIndented = true,
+    };
+
+    private static readonly TimeSpan s_connectTimeout = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan s_logOnTimeout = TimeSpan.FromSeconds(25);
+
+    private readonly string _docsDir;
+    private readonly Action<string> _log;
+    private readonly Action<SteamAuthStatus> _onAuthChanged;
+    private readonly Action<DownloadProgressDto> _onProgress;
+
+    private readonly object _clientLock = new();
+    private SteamClient? _steamClient;
+    private CallbackManager? _callbackManager;
+    private SteamUser? _steamUser;
+    private SteamApps? _steamApps;
+    private SteamContent? _steamContent;
+    private SteamUnifiedMessages? _steamUnifiedMessages;
+    private PublishedFile? _publishedFile;
+
+    private Thread? _pumpThread;
+    private volatile bool _pumpRunning;
+
+    private TaskCompletionSource<bool>? _connectTcs;
+    private TaskCompletionSource<SteamUser.LoggedOnCallback>? _logOnTcs;
+
+    private readonly ConcurrentDictionary<(uint DepotId, string Host), string> _cdnAuthTokens = new();
+    private readonly ConcurrentDictionary<uint, byte[]> _depotKeyCache = new();
+    private bool _tmlFreeLicenseRequested;
+
+    private volatile bool _connected;
+    private volatile bool _loggedOn;
+    private string? _accountName;
+    private string? _steamId;
+    private string _stateText = "Signed out";
+
+    public SteamManager(
+        string docsDir,
+        Action<string> log,
+        Action<SteamAuthStatus> onAuthChanged,
+        Action<DownloadProgressDto> onProgress)
+    {
+        _docsDir = docsDir;
+        _log = log;
+        _onAuthChanged = onAuthChanged;
+        _onProgress = onProgress;
+    }
+
+    public string SessionPath => Path.Combine(_docsDir, "steam_session.json");
+    public string TerrariaDir => Path.Combine(_docsDir, "Terraria");
+    public string TerrariaContentDir => Path.Combine(TerrariaDir, "Content");
+    public string TerrariaMetaPath => Path.Combine(TerrariaDir, "terraria_install_meta.json");
+    public string TmlDir => Path.Combine(_docsDir, "tModLoader");
+    public string WorkshopRawDir => Path.Combine(TmlDir, "Workshop");
+    public string ModsDir => Path.Combine(TmlDir, "Mods");
+    public string InstalledModsMetaPath => Path.Combine(TmlDir, "installed_mods.json");
+
+    public SteamAuthStatus GetAuthStatus()
+        => new(_connected, _loggedOn, _accountName, _steamId, _stateText);
+
+    public TerrariaInstallStatus GetTerrariaStatus()
+    {
+        bool dirHasFiles = false;
+        if (Directory.Exists(TerrariaContentDir))
+        {
+            try
+            {
+                dirHasFiles = Directory.EnumerateFiles(TerrariaContentDir, "*", SearchOption.AllDirectories).Any();
+            }
+            catch
+            {
+                dirHasFiles = false;
+            }
+        }
+
+        if (File.Exists(TerrariaMetaPath))
+        {
+            try
+            {
+                var meta = JsonSerializer.Deserialize<TerrariaInstallMeta>(File.ReadAllText(TerrariaMetaPath), s_jsonOptions);
+                if (meta != null && dirHasFiles && meta.FileCount > 0)
+                {
+                    return new TerrariaInstallStatus(
+                        Installed: true,
+                        DepotId: meta.DepotId,
+                        ManifestId: meta.ManifestId,
+                        FileCount: meta.FileCount,
+                        TotalBytes: meta.TotalBytes,
+                        ContentDir: TerrariaContentDir,
+                        DownloadedAtUtc: meta.DownloadedAtUtc
+                    );
+                }
+            }
+            catch
+            {
+                // Ignore broken metadata and fall through.
+            }
+        }
+
+        return new TerrariaInstallStatus(
+            Installed: false,
+            DepotId: 0,
+            ManifestId: 0,
+            FileCount: 0,
+            TotalBytes: 0,
+            ContentDir: TerrariaContentDir,
+            DownloadedAtUtc: null
+        );
+    }
+
+    public List<InstalledModDto> GetInstalledMods()
+    {
+        Directory.CreateDirectory(ModsDir);
+        Dictionary<string, InstalledModMeta> metaMap = LoadInstalledModsMeta();
+        var list = new List<InstalledModDto>();
+
+        foreach (string path in Directory.EnumerateFiles(ModsDir, "*.tmod", SearchOption.TopDirectoryOnly).OrderBy(Path.GetFileName))
+        {
+            var fi = new FileInfo(path);
+            metaMap.TryGetValue(fi.Name, out InstalledModMeta? meta);
+            list.Add(new InstalledModDto(
+                FileName: fi.Name,
+                SizeBytes: fi.Length,
+                WorkshopId: meta?.WorkshopId,
+                Title: meta?.Title,
+                ModVersionFolder: meta?.ModVersionFolder,
+                UpdatedAtUtc: meta?.UpdatedAtUtc ?? fi.LastWriteTimeUtc.ToString("O")
+            ));
+        }
+
+        return list;
+    }
+
+    public bool DeleteInstalledMod(string fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName) ||
+            fileName.Contains('/') ||
+            fileName.Contains('\\') ||
+            fileName.Contains(".."))
+        {
+            throw new ArgumentException("Invalid mod filename.", nameof(fileName));
+        }
+
+        string fullPath = Path.GetFullPath(Path.Combine(ModsDir, fileName));
+        string rootWithSep = Path.GetFullPath(ModsDir);
+        if (!rootWithSep.EndsWith(Path.DirectorySeparatorChar))
+        {
+            rootWithSep += Path.DirectorySeparatorChar;
+        }
+        if (!fullPath.StartsWith(rootWithSep, StringComparison.Ordinal))
+        {
+            throw new ArgumentException("Mod path escapes Mods directory.", nameof(fileName));
+        }
+
+        bool deleted = false;
+        if (File.Exists(fullPath))
+        {
+            File.Delete(fullPath);
+            deleted = true;
+        }
+
+        Dictionary<string, InstalledModMeta> meta = LoadInstalledModsMeta();
+        if (meta.Remove(fileName))
+        {
+            SaveInstalledModsMeta(meta);
+        }
+
+        _log($"[MOD] Deleted {fileName}");
+        return deleted;
+    }
+
+    public async Task<bool> TryAutoLoginAsync(CancellationToken ct)
+    {
+        SteamSessionData? session = LoadSession();
+        if (session == null ||
+            string.IsNullOrWhiteSpace(session.AccountName) ||
+            string.IsNullOrWhiteSpace(session.RefreshToken))
+        {
+            SetAuthState(false, false, null, null, "Signed out");
+            return false;
+        }
+
+        _log($"[STEAM] Restoring saved session for '{session.AccountName}'...");
+        SetAuthState(false, false, session.AccountName, null, $"Signing in as {session.AccountName}...");
+
+        try
+        {
+            await EnsureConnectedAsync(ct).ConfigureAwait(false);
+            EResult res = await LogOnWithTokenAsync(session.AccountName, session.RefreshToken, ct).ConfigureAwait(false);
+            if (res == EResult.OK)
+            {
+                return true;
+            }
+
+            _log($"[STEAM] Saved session logon failed ({res}).");
+            if (IsTokenInvalidResult(res))
+            {
+                session.RefreshToken = null;
+                SaveSession(session);
+            }
+            SetAuthState(_connected, false, null, null, $"Session expired ({res})");
+            return false;
+        }
+        catch (OperationCanceledException)
+        {
+            SetAuthState(false, false, null, null, "Sign-in cancelled");
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _log($"[STEAM] Auto-login failed: {ex.Message}");
+            SetAuthState(false, false, null, null, $"Offline / Auto-login failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    public async Task LoginWithQrAsync(
+        Action<string> onQrUrl,
+        Action<string> onAuthStatus,
+        CancellationToken ct)
+    {
+        onAuthStatus("Connecting to Steam...");
+        SetAuthState(false, false, null, null, "Connecting to Steam...");
+        await EnsureConnectedAsync(ct).ConfigureAwait(false);
+
+        if (_steamClient == null)
+        {
+            throw new InvalidOperationException("SteamClient is not initialized.");
+        }
+
+        onAuthStatus("Requesting QR login challenge...");
+        _log("[STEAM] Starting QR authentication session...");
+
+        var details = new AuthSessionDetails
+        {
+            DeviceFriendlyName = "tModLoader iOS (iPad)",
+            PlatformType = EAuthTokenPlatformType.k_EAuthTokenPlatformType_SteamClient,
+            ClientOSType = EOSType.MacOS15,
+            IsPersistentSession = true,
+        };
+
+        QrAuthSession authSession = await _steamClient.Authentication.BeginAuthSessionViaQRAsync(details).ConfigureAwait(false);
+        authSession.ChallengeURLChanged = () =>
+        {
+            string? url = authSession.ChallengeURL;
+            if (!string.IsNullOrEmpty(url))
+            {
+                onQrUrl(url);
+            }
+        };
+
+        if (!string.IsNullOrEmpty(authSession.ChallengeURL))
+        {
+            onQrUrl(authSession.ChallengeURL);
+        }
+
+        onAuthStatus("Scan QR code with Steam Mobile App...");
+        AuthPollResult poll = await authSession.PollingWaitForResultAsync(ct).ConfigureAwait(false);
+
+        SaveSession(new SteamSessionData
+        {
+            AccountName = poll.AccountName,
+            RefreshToken = poll.RefreshToken,
+            GuardData = poll.NewGuardData ?? LoadSession()?.GuardData,
+        });
+
+        onAuthStatus($"Signing in as {poll.AccountName}...");
+        EResult logOnRes = await LogOnWithTokenAsync(poll.AccountName, poll.RefreshToken, ct).ConfigureAwait(false);
+        if (logOnRes != EResult.OK)
+        {
+            throw new InvalidOperationException($"Steam LogOn failed after QR auth: {logOnRes}");
+        }
+    }
+
+    public async Task LoginWithCredentialsAsync(
+        string username,
+        string password,
+        bool remember,
+        Func<string, string, Task<string?>> promptCodeAsync,
+        Action<string> onAuthStatus,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(username) || string.IsNullOrEmpty(password))
+        {
+            throw new ArgumentException("Steam username and password are required.");
+        }
+
+        onAuthStatus("Connecting to Steam...");
+        SetAuthState(false, false, username, null, "Connecting to Steam...");
+        await EnsureConnectedAsync(ct).ConfigureAwait(false);
+
+        if (_steamClient == null)
+        {
+            throw new InvalidOperationException("SteamClient is not initialized.");
+        }
+
+        SteamSessionData? prev = LoadSession();
+        string? savedGuardData = string.Equals(prev?.AccountName, username, StringComparison.OrdinalIgnoreCase)
+            ? prev?.GuardData
+            : null;
+
+        onAuthStatus($"Authenticating '{username}'...");
+        _log($"[STEAM] Starting credentials authentication for '{username}'...");
+
+        var details = new AuthSessionDetails
+        {
+            Username = username,
+            Password = password,
+            DeviceFriendlyName = "tModLoader iOS (iPad)",
+            PlatformType = EAuthTokenPlatformType.k_EAuthTokenPlatformType_SteamClient,
+            ClientOSType = EOSType.MacOS15,
+            IsPersistentSession = remember,
+            GuardData = savedGuardData,
+            Authenticator = new IosSteamAuthenticator(promptCodeAsync, onAuthStatus),
+        };
+
+        CredentialsAuthSession authSession = await _steamClient.Authentication.BeginAuthSessionViaCredentialsAsync(details).ConfigureAwait(false);
+        AuthPollResult poll = await authSession.PollingWaitForResultAsync(ct).ConfigureAwait(false);
+
+        var sessionToSave = new SteamSessionData
+        {
+            AccountName = remember ? poll.AccountName : (poll.NewGuardData != null ? poll.AccountName : prev?.AccountName),
+            RefreshToken = remember ? poll.RefreshToken : null,
+            GuardData = poll.NewGuardData ?? savedGuardData,
+        };
+        if (!string.IsNullOrWhiteSpace(sessionToSave.RefreshToken) || !string.IsNullOrWhiteSpace(sessionToSave.GuardData))
+        {
+            SaveSession(sessionToSave);
+        }
+
+        onAuthStatus($"Signing in as {poll.AccountName}...");
+        EResult logOnRes = await LogOnWithTokenAsync(poll.AccountName, poll.RefreshToken, ct).ConfigureAwait(false);
+        if (logOnRes != EResult.OK)
+        {
+            throw new InvalidOperationException($"Steam LogOn failed: {logOnRes}");
+        }
+    }
+
+    public Task LogoutAsync()
+    {
+        try
+        {
+            if (File.Exists(SessionPath))
+            {
+                File.Delete(SessionPath);
+            }
+        }
+        catch (Exception ex)
+        {
+            _log($"[STEAM] Failed removing session file: {ex.Message}");
+        }
+
+        DisconnectClient();
+        _depotKeyCache.Clear();
+        _cdnAuthTokens.Clear();
+        _tmlFreeLicenseRequested = false;
+        SetAuthState(false, false, null, null, "Signed out");
+        _log("[STEAM] Signed out and cleared saved session.");
+        return Task.CompletedTask;
+    }
+
+    public async Task<TerrariaInstallStatus> DownloadTerrariaContentAsync(CancellationToken ct)
+    {
+        EnsureLoggedOn();
+        if (_steamApps == null)
+        {
+            throw new InvalidOperationException("SteamApps handler is unavailable.");
+        }
+
+        ReportProgress(0.0, "Fetching Terraria (AppID 105600) product info...", 0, 0, 0, 0, 0);
+        _log("[TERRARIA] Requesting PICS access token and app info for AppID 105600...");
+
+        KeyValue depotsSection = await FetchAppDepotsAsync(TerrariaAppId, ct).ConfigureAwait(false);
+        (uint depotId, ulong manifestId, string osHint) = SelectTerrariaDepot(depotsSection);
+        _log($"[TERRARIA] Selected depot {depotId} ({osHint}), public manifest {manifestId}");
+
+        byte[] depotKey = await GetDepotKeyAsync(TerrariaAppId, depotId, ct).ConfigureAwait(false);
+
+        Directory.CreateDirectory(TerrariaContentDir);
+
+        (int fileCount, long totalBytes) = await DownloadDepotFilesAsync(
+            appId: TerrariaAppId,
+            depotId: depotId,
+            manifestId: manifestId,
+            depotKey: depotKey,
+            isUgc: false,
+            outputRootDir: TerrariaContentDir,
+            mapRelativePath: MapTerrariaContentRelativePath,
+            label: "Terraria Content",
+            ct: ct
+        ).ConfigureAwait(false);
+
+        var meta = new TerrariaInstallMeta
+        {
+            DepotId = depotId,
+            ManifestId = manifestId,
+            FileCount = fileCount,
+            TotalBytes = totalBytes,
+            DownloadedAtUtc = DateTime.UtcNow.ToString("O"),
+        };
+        File.WriteAllText(TerrariaMetaPath, JsonSerializer.Serialize(meta, s_jsonOptions));
+
+        ReportProgress(1.0, $"Terraria Content ready ({fileCount} files, {totalBytes / (1024.0 * 1024.0):F1} MiB)", totalBytes, totalBytes, 0, fileCount, fileCount);
+        _log($"[TERRARIA] Completed Content/ sync: {fileCount} files ({totalBytes / (1024.0 * 1024.0):F2} MiB).");
+        return GetTerrariaStatus();
+    }
+
+    public async Task<List<WorkshopSearchResultDto>> SearchWorkshopAsync(string query, int page, CancellationToken ct)
+    {
+        EnsureLoggedOn();
+        if (_publishedFile == null)
+        {
+            throw new InvalidOperationException("PublishedFile service is unavailable.");
+        }
+
+        string trimmed = (query ?? string.Empty).Trim();
+        uint queryType = string.IsNullOrEmpty(trimmed)
+            ? (uint)EPublishedFileQueryType.k_PublishedFileQueryType_RankedByTotalUniqueSubscriptions
+            : (uint)EPublishedFileQueryType.k_PublishedFileQueryType_RankedByTextSearch;
+
+        var req = new CPublishedFile_QueryFiles_Request
+        {
+            appid = TmlAppId,
+            page = (uint)Math.Max(1, page),
+            numperpage = 20,
+            query_type = queryType,
+            search_text = trimmed,
+            return_short_description = true,
+            return_metadata = true,
+            strip_description_bbcode = true,
+        };
+
+        SteamUnifiedMessages.ServiceMethodResponse<CPublishedFile_QueryFiles_Response> resp =
+            await _publishedFile.QueryFiles(req).ToTask().WaitAsync(ct).ConfigureAwait(false);
+        if (resp.Result != EResult.OK)
+        {
+            throw new InvalidOperationException($"Workshop search failed: {resp.Result}");
+        }
+
+        var results = new List<WorkshopSearchResultDto>(resp.Body.publishedfiledetails.Count);
+        foreach (PublishedFileDetails item in resp.Body.publishedfiledetails)
+        {
+            if (item.result != (uint)EResult.OK && item.publishedfileid == 0)
+            {
+                continue;
+            }
+            if ((EWorkshopFileType)item.file_type == EWorkshopFileType.Collection)
+            {
+                // Still show collections? Mark clearly so users can distinguish collections from mods.
+            }
+
+            string title = string.IsNullOrWhiteSpace(item.title) ? $"Workshop {item.publishedfileid}" : item.title;
+            if ((EWorkshopFileType)item.file_type == EWorkshopFileType.Collection)
+            {
+                title = $"[Collection] {title}";
+            }
+
+            string desc = (item.short_description ?? string.Empty)
+                .Replace('\r', ' ')
+                .Replace('\n', ' ')
+                .Trim();
+            if (desc.Length > 140)
+            {
+                desc = desc[..137] + "...";
+            }
+
+            results.Add(new WorkshopSearchResultDto(
+                Id: item.publishedfileid.ToString(CultureInfo.InvariantCulture),
+                Title: title,
+                Subscriptions: item.subscriptions,
+                FileSize: (long)item.file_size,
+                TimeUpdated: item.time_updated,
+                ShortDescription: desc
+            ));
+        }
+
+        _log($"[WORKSHOP] Search '{trimmed}' (page {Math.Max(1, page)}) returned {results.Count} items.");
+        return results;
+    }
+
+    public async Task<List<InstalledModDto>> InstallWorkshopItemAsync(string input, CancellationToken ct)
+    {
+        EnsureLoggedOn();
+        if (_publishedFile == null || _steamApps == null)
+        {
+            throw new InvalidOperationException("Steam Workshop services unavailable.");
+        }
+
+        ulong rootId = ParseWorkshopId(input);
+        _log($"[WORKSHOP] Resolving Workshop item {rootId}...");
+        ReportProgress(0.0, $"Resolving Workshop {rootId}...", 0, 0, 0, 0, 0);
+
+        if (!_tmlFreeLicenseRequested)
+        {
+            try
+            {
+                await _steamApps.RequestFreeLicense(TmlAppId).ToTask().WaitAsync(ct).ConfigureAwait(false);
+                _tmlFreeLicenseRequested = true;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _log($"[WORKSHOP] RequestFreeLicense(1281930) note: {ex.Message}");
+            }
+        }
+
+        uint workshopDepotId = TmlAppId;
+        try
+        {
+            KeyValue tmlDepots = await FetchAppDepotsAsync(TmlAppId, ct).ConfigureAwait(false);
+            uint parsedWorkshopDepot = tmlDepots["workshopdepot"].AsUnsignedInteger();
+            if (parsedWorkshopDepot != 0)
+            {
+                workshopDepotId = parsedWorkshopDepot;
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log($"[WORKSHOP] Using default workshop depot {workshopDepotId} ({ex.Message})");
+        }
+
+        var itemsToDownload = new List<PublishedFileDetails>();
+        var visited = new HashSet<ulong>();
+        await ResolveWorkshopTreeAsync(rootId, visited, itemsToDownload, ct).ConfigureAwait(false);
+
+        if (itemsToDownload.Count == 0)
+        {
+            throw new InvalidOperationException($"No downloadable mod items found for Workshop ID {rootId}.");
+        }
+
+        _log($"[WORKSHOP] Resolved {itemsToDownload.Count} item(s) to install (workshop depot {workshopDepotId}).");
+
+        byte[]? workshopDepotKey = null;
+        if (itemsToDownload.Any(d => d.hcontent_file > 0))
+        {
+            workshopDepotKey = await GetDepotKeyAsync(TmlAppId, workshopDepotId, ct).ConfigureAwait(false);
+        }
+
+        Directory.CreateDirectory(ModsDir);
+        Directory.CreateDirectory(WorkshopRawDir);
+
+        Dictionary<string, InstalledModMeta> modMeta = LoadInstalledModsMeta();
+        var installedNow = new List<InstalledModDto>();
+
+        for (int idx = 0; idx < itemsToDownload.Count; idx++)
+        {
+            ct.ThrowIfCancellationRequested();
+            PublishedFileDetails details = itemsToDownload[idx];
+            string itemTitle = string.IsNullOrWhiteSpace(details.title) ? details.publishedfileid.ToString(CultureInfo.InvariantCulture) : details.title;
+            string itemDir = Path.Combine(WorkshopRawDir, details.publishedfileid.ToString(CultureInfo.InvariantCulture));
+            Directory.CreateDirectory(itemDir);
+
+            _log($"[WORKSHOP] ({idx + 1}/{itemsToDownload.Count}) Installing '{itemTitle}' ({details.publishedfileid})...");
+
+            if (!string.IsNullOrWhiteSpace(details.file_url))
+            {
+                await DownloadWorkshopWebFileAsync(details, itemDir, idx, itemsToDownload.Count, ct).ConfigureAwait(false);
+            }
+            else if (details.hcontent_file > 0)
+            {
+                await DownloadWorkshopDepotItemAsync(
+                    workshopDepotId,
+                    details,
+                    workshopDepotKey!,
+                    itemDir,
+                    ct
+                ).ConfigureAwait(false);
+            }
+            else
+            {
+                _log($"[WORKSHOP] Skipping {details.publishedfileid} ('{itemTitle}'): no hcontent_file or file_url.");
+                continue;
+            }
+
+            List<(string FullPath, string? VersionFolder)> selectedTmods = SelectLatestTmodFilesOnDisk(itemDir);
+            if (selectedTmods.Count == 0)
+            {
+                _log($"[WORKSHOP] Warning: No .tmod files found inside downloaded Workshop item {details.publishedfileid}.");
+                continue;
+            }
+
+            foreach ((string srcTmodPath, string? verFolder) in selectedTmods)
+            {
+                string fileName = Path.GetFileName(srcTmodPath);
+                string dstTmodPath = Path.Combine(ModsDir, fileName);
+                File.Copy(srcTmodPath, dstTmodPath, overwrite: true);
+                var fi = new FileInfo(dstTmodPath);
+
+                var entry = new InstalledModMeta
+                {
+                    FileName = fileName,
+                    WorkshopId = details.publishedfileid.ToString(CultureInfo.InvariantCulture),
+                    Title = itemTitle,
+                    ModVersionFolder = verFolder,
+                    SizeBytes = fi.Length,
+                    UpdatedAtUtc = DateTime.UtcNow.ToString("O"),
+                };
+                modMeta[fileName] = entry;
+                installedNow.Add(new InstalledModDto(
+                    entry.FileName,
+                    entry.SizeBytes,
+                    entry.WorkshopId,
+                    entry.Title,
+                    entry.ModVersionFolder,
+                    entry.UpdatedAtUtc
+                ));
+
+                _log($"[WORKSHOP] Installed {fileName} ({fi.Length / (1024.0 * 1024.0):F2} MiB, folder={verFolder ?? "root"})");
+            }
+        }
+
+        SaveInstalledModsMeta(modMeta);
+        ReportProgress(1.0, $"Installed {installedNow.Count} mod file(s)", 0, 0, 0, installedNow.Count, installedNow.Count);
+        return GetInstalledMods();
+    }
+
+    private async Task ResolveWorkshopTreeAsync(
+        ulong pubFileId,
+        HashSet<ulong> visited,
+        List<PublishedFileDetails> output,
+        CancellationToken ct)
+    {
+        if (visited.Count >= 64 || !visited.Add(pubFileId))
+        {
+            return;
+        }
+
+        var req = new CPublishedFile_GetDetails_Request
+        {
+            appid = TmlAppId,
+            includechildren = true,
+            includemetadata = true,
+        };
+        req.publishedfileids.Add(pubFileId);
+
+        SteamUnifiedMessages.ServiceMethodResponse<CPublishedFile_GetDetails_Response> resp =
+            await _publishedFile!.GetDetails(req).ToTask().WaitAsync(ct).ConfigureAwait(false);
+        if (resp.Result != EResult.OK)
+        {
+            throw new InvalidOperationException($"PublishedFile.GetDetails failed for {pubFileId}: {resp.Result}");
+        }
+
+        PublishedFileDetails? details = resp.Body.publishedfiledetails.FirstOrDefault();
+        if (details == null || details.result != (uint)EResult.OK)
+        {
+            uint err = details?.result ?? 0;
+            throw new InvalidOperationException($"Workshop item {pubFileId} not found or inaccessible (EResult={(EResult)err}).");
+        }
+
+        var fileType = (EWorkshopFileType)details.file_type;
+        if (fileType == EWorkshopFileType.Collection)
+        {
+            _log($"[WORKSHOP] Expanding collection '{details.title}' ({details.children.Count} items)...");
+            foreach (PublishedFileDetails.Child child in details.children)
+            {
+                await ResolveWorkshopTreeAsync(child.publishedfileid, visited, output, ct).ConfigureAwait(false);
+            }
+            return;
+        }
+
+        // Recurse required mod dependencies listed in children before/alongside the parent mod.
+        if (details.children.Count > 0)
+        {
+            foreach (PublishedFileDetails.Child dep in details.children)
+            {
+                await ResolveWorkshopTreeAsync(dep.publishedfileid, visited, output, ct).ConfigureAwait(false);
+            }
+        }
+
+        if (details.consumer_appid != 0 && details.consumer_appid != TmlAppId)
+        {
+            _log($"[WORKSHOP] Skipping {pubFileId}: belongs to AppID {details.consumer_appid}, not tModLoader ({TmlAppId}).");
+            return;
+        }
+
+        output.Add(details);
+    }
+
+    private async Task DownloadWorkshopDepotItemAsync(
+        uint workshopDepotId,
+        PublishedFileDetails details,
+        byte[] depotKey,
+        string itemDir,
+        CancellationToken ct)
+    {
+        string title = string.IsNullOrWhiteSpace(details.title) ? details.publishedfileid.ToString(CultureInfo.InvariantCulture) : details.title;
+        IReadOnlyCollection<SteamKit2.CDN.Server> allServers = await _steamContent!.GetServersForSteamPipe(_steamClient!.CellID).ToTask().WaitAsync(ct).ConfigureAwait(false);
+        List<SteamKit2.CDN.Server> servers = FilterCdnServers(allServers, TmlAppId);
+        if (servers.Count == 0)
+        {
+            throw new InvalidOperationException("No Steam CDN servers available for Workshop download.");
+        }
+
+        using var cdnClient = new SteamKit2.CDN.Client(_steamClient);
+        DepotManifest manifest = await DownloadManifestWithRetryAsync(
+            cdnClient,
+            servers,
+            TmlAppId,
+            workshopDepotId,
+            details.hcontent_file,
+            isUgc: true,
+            depotKey,
+            ct
+        ).ConfigureAwait(false);
+
+        List<DepotManifest.FileData> manifestFiles = manifest.Files ?? new List<DepotManifest.FileData>();
+        HashSet<string> selectedPaths = SelectLatestTmodRelativePaths(manifestFiles);
+
+        await DownloadManifestSelectedFilesAsync(
+            cdnClient,
+            servers,
+            TmlAppId,
+            workshopDepotId,
+            depotKey,
+            manifestFiles,
+            itemDir,
+            file =>
+            {
+                string norm = file.FileName.Replace('\\', '/').TrimStart('/');
+                if (selectedPaths.Count > 0)
+                {
+                    return selectedPaths.Contains(norm) ? norm : null;
+                }
+                return norm;
+            },
+            $"Mod: {title}",
+            ct
+        ).ConfigureAwait(false);
+    }
+
+    private async Task DownloadWorkshopWebFileAsync(
+        PublishedFileDetails details,
+        string itemDir,
+        int index,
+        int total,
+        CancellationToken ct)
+    {
+        string rawName = string.IsNullOrWhiteSpace(details.filename)
+            ? $"{details.publishedfileid}.tmod"
+            : Path.GetFileName(details.filename.Replace('\\', '/'));
+        string destPath = Path.Combine(itemDir, rawName);
+        string tmpPath = destPath + ".tmltmp";
+
+        using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("tModLoader-iOS/0.3");
+        using HttpResponseMessage resp = await http.GetAsync(details.file_url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
+        long totalBytes = resp.Content.Headers.ContentLength ?? (long)details.file_size;
+
+        long done = 0;
+        var sw = Stopwatch.StartNew();
+        long lastReport = 0;
+
+        await using (Stream src = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
+        await using (var dst = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true))
+        {
+            byte[] buf = ArrayPool<byte>.Shared.Rent(65536);
+            try
+            {
+                while (true)
+                {
+                    int read = await src.ReadAsync(buf, ct).ConfigureAwait(false);
+                    if (read <= 0)
+                    {
+                        break;
+                    }
+                    await dst.WriteAsync(buf.AsMemory(0, read), ct).ConfigureAwait(false);
+                    done += read;
+
+                    long ms = sw.ElapsedMilliseconds;
+                    if (ms - lastReport >= 200)
+                    {
+                        lastReport = ms;
+                        double speed = ms > 0 ? (done / (1024.0 * 1024.0)) / (ms / 1000.0) : 0.0;
+                        double frac = totalBytes > 0 ? Math.Clamp((double)done / totalBytes, 0.0, 1.0) : 0.5;
+                        ReportProgress(frac, $"Workshop ({index + 1}/{total}) {rawName}: {done / (1024.0 * 1024.0):F1} MiB ({speed:F1} MiB/s)", done, totalBytes, speed, index, total);
+                    }
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buf);
+            }
+        }
+
+        if (File.Exists(destPath))
+        {
+            File.Delete(destPath);
+        }
+        File.Move(tmpPath, destPath);
+    }
+
+    private async Task<(int FileCount, long TotalBytes)> DownloadDepotFilesAsync(
+        uint appId,
+        uint depotId,
+        ulong manifestId,
+        byte[] depotKey,
+        bool isUgc,
+        string outputRootDir,
+        Func<DepotManifest.FileData, string?> mapRelativePath,
+        string label,
+        CancellationToken ct)
+    {
+        IReadOnlyCollection<SteamKit2.CDN.Server> allServers =
+            await _steamContent!.GetServersForSteamPipe(_steamClient!.CellID).ToTask().WaitAsync(ct).ConfigureAwait(false);
+        List<SteamKit2.CDN.Server> servers = FilterCdnServers(allServers, appId);
+        if (servers.Count == 0)
+        {
+            throw new InvalidOperationException($"No Steam CDN servers returned for AppID {appId}.");
+        }
+
+        _log($"[{label}] Using {servers.Count} CDN servers (primary: {servers[0].Host}). Downloading manifest {manifestId}...");
+        ReportProgress(0.02, $"{label}: Downloading manifest...", 0, 0, 0, 0, 0);
+
+        using var cdnClient = new SteamKit2.CDN.Client(_steamClient);
+        DepotManifest manifest = await DownloadManifestWithRetryAsync(
+            cdnClient,
+            servers,
+            appId,
+            depotId,
+            manifestId,
+            isUgc,
+            depotKey,
+            ct
+        ).ConfigureAwait(false);
+
+        List<DepotManifest.FileData> files = manifest.Files ?? new List<DepotManifest.FileData>();
+        return await DownloadManifestSelectedFilesAsync(
+            cdnClient,
+            servers,
+            appId,
+            depotId,
+            depotKey,
+            files,
+            outputRootDir,
+            mapRelativePath,
+            label,
+            ct
+        ).ConfigureAwait(false);
+    }
+
+    private async Task<DepotManifest> DownloadManifestWithRetryAsync(
+        SteamKit2.CDN.Client cdnClient,
+        List<SteamKit2.CDN.Server> servers,
+        uint appId,
+        uint depotId,
+        ulong manifestId,
+        bool isUgc,
+        byte[]? depotKey,
+        CancellationToken ct)
+    {
+        ulong requestCode = 0;
+        DateTime requestCodeExpiry = DateTime.MinValue;
+        Exception? lastError = null;
+        int maxAttempts = Math.Min(servers.Count * 2, 12);
+
+        for (int attempt = 0; attempt < maxAttempts; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            SteamKit2.CDN.Server server = servers[attempt % servers.Count];
+
+            if (requestCode == 0 || DateTime.UtcNow >= requestCodeExpiry)
+            {
+                requestCode = await _steamContent!.GetManifestRequestCode(
+                    depotId,
+                    appId,
+                    manifestId,
+                    isUgc ? null : "public"
+                ).ToTask().WaitAsync(ct).ConfigureAwait(false);
+                requestCodeExpiry = DateTime.UtcNow.AddMinutes(4);
+                if (requestCode == 0)
+                {
+                    throw new InvalidOperationException($"Steam denied manifest request code for depot {depotId} manifest {manifestId} (AppID {appId}).");
+                }
+            }
+
+            _cdnAuthTokens.TryGetValue((depotId, server.Host ?? string.Empty), out string? cdnToken);
+
+            try
+            {
+                return await cdnClient.DownloadManifestAsync(
+                    depotId,
+                    manifestId,
+                    requestCode,
+                    server,
+                    depotKey,
+                    null,
+                    cdnToken
+                ).WaitAsync(ct).ConfigureAwait(false);
+            }
+            catch (SteamKitWebRequestException ex) when (ex.StatusCode == HttpStatusCode.Forbidden && server.Host != null && !_cdnAuthTokens.ContainsKey((depotId, server.Host)))
+            {
+                await RequestCdnAuthTokenAsync(appId, depotId, server.Host, ct).ConfigureAwait(false);
+                lastError = ex;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                lastError = ex;
+                _log($"[CDN] Manifest retry {attempt + 1}/{maxAttempts} ({server.Host}): {ex.Message}");
+            }
+        }
+
+        throw new InvalidOperationException($"Failed to download manifest {manifestId} for depot {depotId}: {lastError?.Message}", lastError);
+    }
+
+    private async Task<(int FileCount, long TotalBytes)> DownloadManifestSelectedFilesAsync(
+        SteamKit2.CDN.Client cdnClient,
+        List<SteamKit2.CDN.Server> servers,
+        uint appId,
+        uint depotId,
+        byte[]? depotKey,
+        List<DepotManifest.FileData> manifestFiles,
+        string outputRootDir,
+        Func<DepotManifest.FileData, string?> mapRelativePath,
+        string label,
+        CancellationToken ct)
+    {
+        string fullRoot = Path.GetFullPath(outputRootDir);
+        string rootWithSep = fullRoot.EndsWith(Path.DirectorySeparatorChar)
+            ? fullRoot
+            : fullRoot + Path.DirectorySeparatorChar;
+
+        var selected = new List<(DepotManifest.FileData File, string RelPath, string DestPath)>();
+        long totalBytes = 0;
+
+        foreach (DepotManifest.FileData file in manifestFiles)
+        {
+            if (file.Flags.HasFlag(EDepotFileFlag.Directory))
+            {
+                continue;
+            }
+            string? rel = mapRelativePath(file);
+            if (string.IsNullOrWhiteSpace(rel))
+            {
+                continue;
+            }
+            rel = rel.Replace('\\', '/').TrimStart('/');
+            string dest = Path.GetFullPath(Path.Combine(fullRoot, rel));
+            if (!dest.StartsWith(rootWithSep, StringComparison.Ordinal))
+            {
+                throw new InvalidDataException($"Blocked unsafe manifest file path: {file.FileName}");
+            }
+
+            selected.Add((file, rel, dest));
+            totalBytes += (long)file.TotalSize;
+        }
+
+        if (selected.Count == 0)
+        {
+            return (0, 0);
+        }
+
+        int totalFiles = selected.Count;
+        int filesDone = 0;
+        long bytesCompleted = 0;
+        var pending = new List<(DepotManifest.FileData File, string RelPath, string DestPath)>();
+
+        foreach (var entry in selected)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (IsExistingFileValid(entry.DestPath, entry.File))
+            {
+                filesDone++;
+                bytesCompleted += (long)entry.File.TotalSize;
+            }
+            else
+            {
+                pending.Add(entry);
+            }
+        }
+
+        _log($"[{label}] Manifest matched {totalFiles} file(s) ({totalBytes / (1024.0 * 1024.0):F2} MiB); {filesDone} cached, {pending.Count} to download.");
+
+        if (pending.Count == 0)
+        {
+            ReportProgress(1.0, $"{label}: All {totalFiles} files verified", totalBytes, totalBytes, 0, totalFiles, totalFiles);
+            return (totalFiles, totalBytes);
+        }
+
+        var sw = Stopwatch.StartNew();
+        long lastProgressTick = 0;
+        long newlyDownloadedBytes = 0;
+        string currentItemName = pending[0].RelPath;
+        object progressLock = new();
+
+        void MaybeReport(string itemName, bool force = false)
+        {
+            lock (progressLock)
+            {
+                currentItemName = itemName;
+                long nowTick = Environment.TickCount64;
+                if (!force && nowTick - lastProgressTick < 200)
+                {
+                    return;
+                }
+                lastProgressTick = nowTick;
+                double elapsedSec = Math.Max(0.05, sw.Elapsed.TotalSeconds);
+                double speedMbps = (Volatile.Read(ref newlyDownloadedBytes) / (1024.0 * 1024.0)) / elapsedSec;
+                long doneBytes = Math.Min(totalBytes, Volatile.Read(ref bytesCompleted));
+                int doneFilesCount = Volatile.Read(ref filesDone);
+                double frac = totalBytes > 0 ? Math.Clamp((double)doneBytes / totalBytes, 0.0, 1.0) : (double)doneFilesCount / totalFiles;
+                string shortName = Path.GetFileName(currentItemName);
+                ReportProgress(
+                    frac,
+                    $"{label}: {doneFilesCount}/{totalFiles} files ({doneBytes / (1024.0 * 1024.0):F1}/{totalBytes / (1024.0 * 1024.0):F1} MiB, {speedMbps:F1} MiB/s) {shortName}",
+                    doneBytes,
+                    totalBytes,
+                    speedMbps,
+                    doneFilesCount,
+                    totalFiles
+                );
+            }
+        }
+
+        MaybeReport(pending[0].RelPath, force: true);
+
+        using var fileLimiter = new SemaphoreSlim(4, 4);
+        using var chunkLimiter = new SemaphoreSlim(6, 6);
+        int serverCursor = 0;
+
+        async Task DownloadSingleFileAsync((DepotManifest.FileData File, string RelPath, string DestPath) item)
+        {
+            await fileLimiter.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                string? parentDir = Path.GetDirectoryName(item.DestPath);
+                if (!string.IsNullOrEmpty(parentDir))
+                {
+                    Directory.CreateDirectory(parentDir);
+                }
+
+                string tmpPath = item.DestPath + ".tmltmp";
+                if (item.File.TotalSize == 0 || item.File.Chunks.Count == 0)
+                {
+                    await using var empty = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None);
+                }
+                else
+                {
+                    await using var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 65536, useAsync: true);
+                    fs.SetLength((long)item.File.TotalSize);
+                    using var writeLock = new SemaphoreSlim(1, 1);
+
+                    Task[] chunkTasks = new Task[item.File.Chunks.Count];
+                    for (int i = 0; i < item.File.Chunks.Count; i++)
+                    {
+                        DepotManifest.ChunkData chunk = item.File.Chunks[i];
+                        chunkTasks[i] = Task.Run(async () =>
+                        {
+                            await chunkLimiter.WaitAsync(ct).ConfigureAwait(false);
+                            int bufLen = Math.Max(1, Math.Max((int)chunk.UncompressedLength, (int)chunk.CompressedLength));
+                            byte[] buffer = ArrayPool<byte>.Shared.Rent(bufLen);
+                            try
+                            {
+                                int written = await DownloadChunkWithRetryAsync(
+                                    cdnClient,
+                                    servers,
+                                    appId,
+                                    depotId,
+                                    chunk,
+                                    buffer,
+                                    depotKey,
+                                    () => Interlocked.Increment(ref serverCursor),
+                                    ct
+                                ).ConfigureAwait(false);
+
+                                await writeLock.WaitAsync(ct).ConfigureAwait(false);
+                                try
+                                {
+                                    fs.Seek((long)chunk.Offset, SeekOrigin.Begin);
+                                    await fs.WriteAsync(buffer.AsMemory(0, written), ct).ConfigureAwait(false);
+                                }
+                                finally
+                                {
+                                    writeLock.Release();
+                                }
+
+                                Interlocked.Add(ref bytesCompleted, written);
+                                Interlocked.Add(ref newlyDownloadedBytes, written);
+                                MaybeReport(item.RelPath);
+                            }
+                            finally
+                            {
+                                ArrayPool<byte>.Shared.Return(buffer);
+                                chunkLimiter.Release();
+                            }
+                        }, ct);
+                    }
+
+                    await Task.WhenAll(chunkTasks).ConfigureAwait(false);
+                    await fs.FlushAsync(ct).ConfigureAwait(false);
+                }
+
+                if (item.File.FileHash is { Length: 20 })
+                {
+                    byte[] actualSha1 = ComputeFileSha1(tmpPath);
+                    if (!actualSha1.AsSpan().SequenceEqual(item.File.FileHash))
+                    {
+                        try { File.Delete(tmpPath); } catch { }
+                        throw new InvalidDataException($"SHA-1 checksum mismatch for '{item.RelPath}'.");
+                    }
+                }
+
+                if (File.Exists(item.DestPath))
+                {
+                    File.Delete(item.DestPath);
+                }
+                File.Move(tmpPath, item.DestPath);
+
+                Interlocked.Increment(ref filesDone);
+                MaybeReport(item.RelPath);
+            }
+            finally
+            {
+                fileLimiter.Release();
+            }
+        }
+
+        Task[] allFileTasks = pending.Select(DownloadSingleFileAsync).ToArray();
+        await Task.WhenAll(allFileTasks).ConfigureAwait(false);
+
+        MaybeReport(pending[^1].RelPath, force: true);
+        return (totalFiles, totalBytes);
+    }
+
+    private async Task<int> DownloadChunkWithRetryAsync(
+        SteamKit2.CDN.Client cdnClient,
+        List<SteamKit2.CDN.Server> servers,
+        uint appId,
+        uint depotId,
+        DepotManifest.ChunkData chunk,
+        byte[] buffer,
+        byte[]? depotKey,
+        Func<int> nextServerIndex,
+        CancellationToken ct)
+    {
+        Exception? lastErr = null;
+        int startIdx = nextServerIndex();
+        int maxAttempts = Math.Min(servers.Count * 2, 10);
+
+        for (int attempt = 0; attempt < maxAttempts; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            SteamKit2.CDN.Server server = servers[(int)((uint)(startIdx + attempt) % (uint)servers.Count)];
+            _cdnAuthTokens.TryGetValue((depotId, server.Host ?? string.Empty), out string? cdnToken);
+
+            try
+            {
+                return await cdnClient.DownloadDepotChunkAsync(
+                    depotId,
+                    chunk,
+                    server,
+                    buffer,
+                    depotKey,
+                    null,
+                    cdnToken
+                ).WaitAsync(ct).ConfigureAwait(false);
+            }
+            catch (SteamKitWebRequestException ex) when (ex.StatusCode == HttpStatusCode.Forbidden && server.Host != null && !_cdnAuthTokens.ContainsKey((depotId, server.Host)))
+            {
+                await RequestCdnAuthTokenAsync(appId, depotId, server.Host, ct).ConfigureAwait(false);
+                lastErr = ex;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                lastErr = ex;
+            }
+        }
+
+        throw new InvalidOperationException($"Failed to download chunk {Convert.ToHexString(chunk.ChunkID ?? Array.Empty<byte>())} after retries: {lastErr?.Message}", lastErr);
+    }
+
+    private async Task RequestCdnAuthTokenAsync(uint appId, uint depotId, string host, CancellationToken ct)
+    {
+        SteamContent.CDNAuthToken auth = await _steamContent!.GetCDNAuthToken(appId, depotId, host).ToTask().WaitAsync(ct).ConfigureAwait(false);
+        if (auth.Result == EResult.OK && !string.IsNullOrEmpty(auth.Token))
+        {
+            _cdnAuthTokens[(depotId, host)] = auth.Token;
+        }
+    }
+
+    private async Task<KeyValue> FetchAppDepotsAsync(uint appId, CancellationToken ct)
+    {
+        SteamApps.PICSTokensCallback tokens =
+            await _steamApps!.PICSGetAccessTokens(appId, null).ToTask().WaitAsync(ct).ConfigureAwait(false);
+
+        ulong accessToken = 0;
+        tokens.AppTokens.TryGetValue(appId, out accessToken);
+
+        var req = new SteamApps.PICSRequest(appId, accessToken);
+        AsyncJobMultiple<SteamApps.PICSProductInfoCallback>.ResultSet resultSet =
+            await _steamApps.PICSGetProductInfo(new[] { req }, Array.Empty<SteamApps.PICSRequest>()).ToTask().WaitAsync(ct).ConfigureAwait(false);
+
+        if (resultSet.Results == null)
+        {
+            throw new InvalidOperationException($"Empty PICS response for AppID {appId}.");
+        }
+
+        foreach (SteamApps.PICSProductInfoCallback cb in resultSet.Results)
+        {
+            if (cb.Apps.TryGetValue(appId, out SteamApps.PICSProductInfoCallback.PICSProductInfo? appInfo))
+            {
+                KeyValue depots = appInfo.KeyValues["depots"];
+                if (depots != KeyValue.Invalid)
+                {
+                    return depots;
+                }
+            }
+        }
+
+        throw new InvalidOperationException($"Missing depots section in PICS app info for AppID {appId}.");
+    }
+
+    private static (uint DepotId, ulong ManifestId, string OsHint) SelectTerrariaDepot(KeyValue depotsSection)
+    {
+        (uint DepotId, ulong ManifestId, string OsHint, int Priority)? best = null;
+
+        foreach (KeyValue depot in depotsSection.Children)
+        {
+            if (!uint.TryParse(depot.Name, NumberStyles.Integer, CultureInfo.InvariantCulture, out uint depotId))
+            {
+                continue;
+            }
+
+            string? gidStr = depot["manifests"]["public"]["gid"].Value;
+            if (string.IsNullOrEmpty(gidStr) ||
+                !ulong.TryParse(gidStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong manifestId))
+            {
+                continue;
+            }
+
+            string osList = depot["config"]["oslist"].Value ?? string.Empty;
+            int priority = 3;
+            string osHint = string.IsNullOrEmpty(osList) ? "shared" : osList;
+            if (osList.Contains("windows", StringComparison.OrdinalIgnoreCase))
+            {
+                priority = 0;
+            }
+            else if (osList.Contains("linux", StringComparison.OrdinalIgnoreCase))
+            {
+                priority = 1;
+            }
+            else if (osList.Contains("macos", StringComparison.OrdinalIgnoreCase))
+            {
+                priority = 2;
+            }
+
+            if (best == null || priority < best.Value.Priority)
+            {
+                best = (depotId, manifestId, osHint, priority);
+            }
+        }
+
+        if (best == null)
+        {
+            throw new InvalidOperationException("No public Terraria depot manifest found in PICS info.");
+        }
+
+        return (best.Value.DepotId, best.Value.ManifestId, best.Value.OsHint);
+    }
+
+    private async Task<byte[]> GetDepotKeyAsync(uint appId, uint depotId, CancellationToken ct)
+    {
+        if (_depotKeyCache.TryGetValue(depotId, out byte[]? cached))
+        {
+            return cached;
+        }
+
+        SteamApps.DepotKeyCallback keyCb =
+            await _steamApps!.GetDepotDecryptionKey(depotId, appId).ToTask().WaitAsync(ct).ConfigureAwait(false);
+        if (keyCb.Result != EResult.OK || keyCb.DepotKey == null || keyCb.DepotKey.Length == 0)
+        {
+            throw new InvalidOperationException(
+                $"Failed to obtain decryption key for depot {depotId} / AppID {appId} (EResult={keyCb.Result}). Verify PC Terraria is owned on this Steam account."
+            );
+        }
+
+        _depotKeyCache[depotId] = keyCb.DepotKey;
+        return keyCb.DepotKey;
+    }
+
+    private static string? MapTerrariaContentRelativePath(DepotManifest.FileData file)
+    {
+        string norm = file.FileName.Replace('\\', '/').TrimStart('/');
+        if (norm.StartsWith("Content/", StringComparison.OrdinalIgnoreCase))
+        {
+            return norm["Content/".Length..];
+        }
+        int idx = norm.IndexOf("/Content/", StringComparison.OrdinalIgnoreCase);
+        if (idx >= 0)
+        {
+            return norm[(idx + "/Content/".Length)..];
+        }
+        return null;
+    }
+
+    private static List<SteamKit2.CDN.Server> FilterCdnServers(IReadOnlyCollection<SteamKit2.CDN.Server> servers, uint appId)
+    {
+        return servers
+            .Where(s =>
+                !string.IsNullOrEmpty(s.Host) &&
+                !s.SteamChinaOnly &&
+                (string.Equals(s.Type, "SteamCache", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(s.Type, "CDN", StringComparison.OrdinalIgnoreCase)) &&
+                (s.AllowedAppIds.Length == 0 || s.AllowedAppIds.Contains(appId)))
+            .OrderBy(s => s.Protocol == SteamKit2.CDN.Server.ConnectionProtocol.HTTPS ? 0 : 1)
+            .ThenBy(s => s.WeightedLoad)
+            .ToList();
+    }
+
+    private static HashSet<string> SelectLatestTmodRelativePaths(List<DepotManifest.FileData> files)
+    {
+        var tmodEntries = new List<(string NormPath, string? Folder, (int Major, int Minor, int Patch, int Build) Ver, bool HasVer)>();
+
+        foreach (DepotManifest.FileData f in files)
+        {
+            if (f.Flags.HasFlag(EDepotFileFlag.Directory))
+            {
+                continue;
+            }
+            string norm = f.FileName.Replace('\\', '/').TrimStart('/');
+            if (!norm.EndsWith(".tmod", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string[] parts = norm.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length >= 2 && TryParseModVersionFolder(parts[0], out var ver))
+            {
+                tmodEntries.Add((norm, parts[0], ver, true));
+            }
+            else if (parts.Length >= 2 && TryParseModVersionFolder(parts[^2], out var parentVer))
+            {
+                tmodEntries.Add((norm, parts[^2], parentVer, true));
+            }
+            else
+            {
+                tmodEntries.Add((norm, null, default, false));
+            }
+        }
+
+        if (tmodEntries.Count == 0)
+        {
+            return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        var versioned = tmodEntries.Where(e => e.HasVer).ToList();
+        if (versioned.Count > 0)
+        {
+            var maxVer = versioned
+                .Select(e => e.Ver)
+                .OrderByDescending(v => v.Major)
+                .ThenByDescending(v => v.Minor)
+                .ThenByDescending(v => v.Patch)
+                .ThenByDescending(v => v.Build)
+                .First();
+            return versioned
+                .Where(e => e.Ver == maxVer)
+                .Select(e => e.NormPath)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        }
+
+        return tmodEntries.Select(e => e.NormPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static List<(string FullPath, string? VersionFolder)> SelectLatestTmodFilesOnDisk(string itemDir)
+    {
+        string fullRoot = Path.GetFullPath(itemDir);
+        string[] all = Directory.EnumerateFiles(fullRoot, "*.tmod", SearchOption.AllDirectories).ToArray();
+        if (all.Length == 0)
+        {
+            return new List<(string, string?)>();
+        }
+
+        var candidates = new List<(string FullPath, string? VerFolder, (int Major, int Minor, int Patch, int Build) Ver, bool HasVer)>();
+        foreach (string path in all)
+        {
+            string rel = Path.GetRelativePath(fullRoot, path).Replace('\\', '/');
+            string[] parts = rel.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length >= 2 && TryParseModVersionFolder(parts[0], out var ver))
+            {
+                candidates.Add((path, parts[0], ver, true));
+            }
+            else if (parts.Length >= 2 && TryParseModVersionFolder(parts[^2], out var parentVer))
+            {
+                candidates.Add((path, parts[^2], parentVer, true));
+            }
+            else
+            {
+                candidates.Add((path, parts.Length >= 2 ? parts[^2] : null, default, false));
+            }
+        }
+
+        var versioned = candidates.Where(c => c.HasVer).ToList();
+        if (versioned.Count > 0)
+        {
+            var maxVer = versioned
+                .Select(c => c.Ver)
+                .OrderByDescending(v => v.Major)
+                .ThenByDescending(v => v.Minor)
+                .ThenByDescending(v => v.Patch)
+                .ThenByDescending(v => v.Build)
+                .First();
+            return versioned
+                .Where(c => c.Ver == maxVer)
+                .Select(c => (c.FullPath, c.VerFolder))
+                .ToList();
+        }
+
+        return candidates.Select(c => (c.FullPath, c.VerFolder)).ToList();
+    }
+
+    private static bool TryParseModVersionFolder(string segment, out (int Major, int Minor, int Patch, int Build) ver)
+    {
+        ver = default;
+        if (string.IsNullOrWhiteSpace(segment))
+        {
+            return false;
+        }
+
+        string s = segment.Trim();
+        if (s.StartsWith('v') || s.StartsWith('V'))
+        {
+            s = s[1..];
+        }
+
+        string[] parts = s.Split('.');
+        if (parts.Length == 0 || parts.Length > 4)
+        {
+            return false;
+        }
+
+        int[] nums = new int[4];
+        for (int i = 0; i < parts.Length; i++)
+        {
+            if (!int.TryParse(parts[i], NumberStyles.None, CultureInfo.InvariantCulture, out nums[i]))
+            {
+                return false;
+            }
+        }
+
+        ver = (nums[0], nums[1], nums[2], nums[3]);
+        return true;
+    }
+
+    private static ulong ParseWorkshopId(string input)
+    {
+        if (string.IsNullOrWhiteSpace(input))
+        {
+            throw new ArgumentException("Please enter a Workshop ID or URL.", nameof(input));
+        }
+
+        string trimmed = input.Trim();
+        if (ulong.TryParse(trimmed, NumberStyles.None, CultureInfo.InvariantCulture, out ulong direct) && direct > 0)
+        {
+            return direct;
+        }
+
+        Match m = WorkshopIdRegex().Match(trimmed);
+        if (m.Success && ulong.TryParse(m.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out ulong urlId) && urlId > 0)
+        {
+            return urlId;
+        }
+
+        throw new ArgumentException($"Could not parse a Steam Workshop ID from '{trimmed}'.", nameof(input));
+    }
+
+    [GeneratedRegex(@"[?&]id=(\d+)", RegexOptions.CultureInvariant)]
+    private static partial Regex WorkshopIdRegex();
+
+    private static bool IsExistingFileValid(string destPath, DepotManifest.FileData file)
+    {
+        if (!File.Exists(destPath))
+        {
+            return false;
+        }
+        var fi = new FileInfo(destPath);
+        if ((ulong)fi.Length != file.TotalSize)
+        {
+            return false;
+        }
+        if (file.FileHash is { Length: 20 })
+        {
+            byte[] sha = ComputeFileSha1(destPath);
+            return sha.AsSpan().SequenceEqual(file.FileHash);
+        }
+        return true;
+    }
+
+    private static byte[] ComputeFileSha1(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536);
+        return SHA1.HashData(fs);
+    }
+
+    private async Task EnsureConnectedAsync(CancellationToken ct)
+    {
+        SteamClient? existing = _steamClient;
+        if (existing != null && existing.IsConnected && _pumpRunning)
+        {
+            _connected = true;
+            return;
+        }
+
+        TaskCompletionSource<bool> connectTcs;
+        lock (_clientLock)
+        {
+            if (_steamClient != null && _steamClient.IsConnected && _pumpRunning)
+            {
+                _connected = true;
+                return;
+            }
+
+            StopClientLocked();
+
+            SteamConfiguration cfg = SteamConfiguration.Create(b =>
+                b.WithProtocolTypes(ProtocolTypes.WebSocket | ProtocolTypes.Tcp));
+            _steamClient = new SteamClient(cfg);
+            _callbackManager = new CallbackManager(_steamClient);
+            _steamUser = _steamClient.GetHandler<SteamUser>();
+            _steamApps = _steamClient.GetHandler<SteamApps>();
+            _steamContent = _steamClient.GetHandler<SteamContent>();
+            _steamUnifiedMessages = _steamClient.GetHandler<SteamUnifiedMessages>();
+            _publishedFile = _steamUnifiedMessages?.CreateService<PublishedFile>();
+
+            _callbackManager.Subscribe<SteamClient.ConnectedCallback>(OnConnected);
+            _callbackManager.Subscribe<SteamClient.DisconnectedCallback>(OnDisconnected);
+            _callbackManager.Subscribe<SteamUser.LoggedOnCallback>(OnLoggedOn);
+            _callbackManager.Subscribe<SteamUser.LoggedOffCallback>(OnLoggedOff);
+
+            _pumpRunning = true;
+            _pumpThread = new Thread(CallbackPumpLoop)
+            {
+                IsBackground = true,
+                Name = "SteamCallbackPump",
+            };
+            _pumpThread.Start();
+
+            connectTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _connectTcs = connectTcs;
+            _steamClient.Connect();
+        }
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(s_connectTimeout);
+        try
+        {
+            await connectTcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            DisconnectClient();
+            throw new TimeoutException("Timed out connecting to Steam CM server.");
+        }
+        catch
+        {
+            if (ct.IsCancellationRequested)
+            {
+                DisconnectClient();
+            }
+            throw;
+        }
+    }
+
+    private async Task<EResult> LogOnWithTokenAsync(string accountName, string accessToken, CancellationToken ct)
+    {
+        if (_steamUser == null)
+        {
+            throw new InvalidOperationException("SteamUser handler not available.");
+        }
+
+        var tcs = new TaskCompletionSource<SteamUser.LoggedOnCallback>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _logOnTcs = tcs;
+
+        _steamUser.LogOn(new SteamUser.LogOnDetails
+        {
+            Username = accountName,
+            AccessToken = accessToken,
+            ShouldRememberPassword = true,
+            ClientOSType = EOSType.MacOS15,
+        });
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(s_logOnTimeout);
+        SteamUser.LoggedOnCallback cb;
+        try
+        {
+            cb = await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException("Timed out waiting for Steam LogOn response.");
+        }
+
+        if (cb.Result == EResult.OK)
+        {
+            string steamIdStr = cb.ClientSteamID?.ConvertToUInt64().ToString(CultureInfo.InvariantCulture) ?? string.Empty;
+            SetAuthState(true, true, accountName, steamIdStr, $"Signed in as {accountName}");
+            _log($"[STEAM] Signed in as '{accountName}' (SteamID={steamIdStr}, CellID={cb.CellID}).");
+        }
+        else
+        {
+            SetAuthState(_connected, false, null, null, $"Sign-in error: {cb.Result}");
+        }
+
+        return cb.Result;
+    }
+
+    private void CallbackPumpLoop()
+    {
+        while (_pumpRunning)
+        {
+            try
+            {
+                _callbackManager?.RunWaitCallbacks(TimeSpan.FromMilliseconds(100));
+            }
+            catch (Exception ex)
+            {
+                _log($"[STEAM] Callback pump error: {ex.Message}");
+                Thread.Sleep(250);
+            }
+        }
+    }
+
+    private void OnConnected(SteamClient.ConnectedCallback callback)
+    {
+        _connected = true;
+        _connectTcs?.TrySetResult(true);
+    }
+
+    private void OnDisconnected(SteamClient.DisconnectedCallback callback)
+    {
+        bool wasLoggedOn = _loggedOn;
+        _connected = false;
+        _loggedOn = false;
+
+        _connectTcs?.TrySetException(new InvalidOperationException("Disconnected from Steam while connecting."));
+        _logOnTcs?.TrySetException(new InvalidOperationException("Disconnected from Steam during logon."));
+
+        if (wasLoggedOn && !callback.UserInitiated)
+        {
+            SetAuthState(false, false, null, null, "Disconnected from Steam");
+            _log("[STEAM] Disconnected from Steam unexpectedly.");
+        }
+    }
+
+    private void OnLoggedOn(SteamUser.LoggedOnCallback callback)
+    {
+        _logOnTcs?.TrySetResult(callback);
+    }
+
+    private void OnLoggedOff(SteamUser.LoggedOffCallback callback)
+    {
+        _loggedOn = false;
+        SetAuthState(_connected, false, null, null, $"Logged off ({callback.Result})");
+        _log($"[STEAM] Logged off: {callback.Result}");
+    }
+
+    private void DisconnectClient()
+    {
+        lock (_clientLock)
+        {
+            StopClientLocked();
+        }
+    }
+
+    private void StopClientLocked()
+    {
+        _pumpRunning = false;
+        try
+        {
+            _steamUser?.LogOff();
+        }
+        catch { }
+        try
+        {
+            _steamClient?.Disconnect();
+        }
+        catch { }
+
+        if (_pumpThread != null && Thread.CurrentThread != _pumpThread)
+        {
+            _pumpThread.Join(TimeSpan.FromMilliseconds(500));
+        }
+
+        _pumpThread = null;
+        _callbackManager = null;
+        _steamUser = null;
+        _steamApps = null;
+        _steamContent = null;
+        _steamUnifiedMessages = null;
+        _publishedFile = null;
+        _steamClient = null;
+        _connected = false;
+        _loggedOn = false;
+    }
+
+    private void EnsureLoggedOn()
+    {
+        if (!_loggedOn || _steamClient == null || !_steamClient.IsConnected)
+        {
+            throw new InvalidOperationException("Please sign in to Steam first.");
+        }
+    }
+
+    private void SetAuthState(bool connected, bool loggedOn, string? accountName, string? steamId, string stateText)
+    {
+        _connected = connected;
+        _loggedOn = loggedOn;
+        _accountName = accountName;
+        _steamId = steamId;
+        _stateText = stateText;
+        _onAuthChanged(GetAuthStatus());
+    }
+
+    private void ReportProgress(double fraction, string message, long doneBytes, long totalBytes, double speedMbps, int filesDone, int totalFiles)
+    {
+        _onProgress(new DownloadProgressDto(
+            Fraction: Math.Clamp(fraction, 0.0, 1.0),
+            Message: message,
+            CompletedBytes: doneBytes,
+            TotalBytes: totalBytes,
+            SpeedMbps: speedMbps,
+            FilesDone: filesDone,
+            TotalFiles: totalFiles
+        ));
+    }
+
+    private SteamSessionData? LoadSession()
+    {
+        if (!File.Exists(SessionPath))
+        {
+            return null;
+        }
+        try
+        {
+            return JsonSerializer.Deserialize<SteamSessionData>(File.ReadAllText(SessionPath), s_jsonOptions);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void SaveSession(SteamSessionData data)
+    {
+        Directory.CreateDirectory(_docsDir);
+        string json = JsonSerializer.Serialize(data, s_jsonOptions);
+        File.WriteAllText(SessionPath, json);
+        try
+        {
+            File.SetUnixFileMode(SessionPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+        catch
+        {
+            // Ignore on filesystems that reject chmod.
+        }
+    }
+
+    private Dictionary<string, InstalledModMeta> LoadInstalledModsMeta()
+    {
+        if (!File.Exists(InstalledModsMetaPath))
+        {
+            return new Dictionary<string, InstalledModMeta>(StringComparer.OrdinalIgnoreCase);
+        }
+        try
+        {
+            var dict = JsonSerializer.Deserialize<Dictionary<string, InstalledModMeta>>(File.ReadAllText(InstalledModsMetaPath), s_jsonOptions);
+            return dict != null
+                ? new Dictionary<string, InstalledModMeta>(dict, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, InstalledModMeta>(StringComparer.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return new Dictionary<string, InstalledModMeta>(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    private void SaveInstalledModsMeta(Dictionary<string, InstalledModMeta> map)
+    {
+        Directory.CreateDirectory(TmlDir);
+        File.WriteAllText(InstalledModsMetaPath, JsonSerializer.Serialize(map, s_jsonOptions));
+    }
+
+    private static bool IsTokenInvalidResult(EResult res) => res is
+        EResult.InvalidPassword or
+        EResult.AccessDenied or
+        EResult.Expired or
+        EResult.AccountLogonDenied or
+        EResult.InvalidLoginAuthCode or
+        EResult.Revoked;
+
+    private sealed class IosSteamAuthenticator : IAuthenticator
+    {
+        private readonly Func<string, string, Task<string?>> _promptAsync;
+        private readonly Action<string> _onStatus;
+
+        public IosSteamAuthenticator(Func<string, string, Task<string?>> promptAsync, Action<string> onStatus)
+        {
+            _promptAsync = promptAsync;
+            _onStatus = onStatus;
+        }
+
+        public Task<bool> AcceptDeviceConfirmationAsync()
+        {
+            _onStatus("Waiting for approval in Steam Mobile App...");
+            return Task.FromResult(true);
+        }
+
+        public async Task<string> GetDeviceCodeAsync(bool previousCodeWasIncorrect)
+        {
+            string msg = previousCodeWasIncorrect
+                ? "Previous authenticator code was incorrect. Enter current Steam Guard mobile code:"
+                : "Enter the 5-character Steam Guard mobile authenticator code:";
+            string? code = await _promptAsync("Steam Guard Code", msg).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(code))
+            {
+                throw new OperationCanceledException("Steam Guard code entry cancelled.");
+            }
+            return code.Trim();
+        }
+
+        public async Task<string> GetEmailCodeAsync(string email, bool previousCodeWasIncorrect)
+        {
+            string msg = previousCodeWasIncorrect
+                ? $"Previous code was incorrect. Enter the Steam Guard code sent to {email}:"
+                : $"Enter the Steam Guard code sent to {email}:";
+            string? code = await _promptAsync("Steam Guard Email Code", msg).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(code))
+            {
+                throw new OperationCanceledException("Steam Guard email code entry cancelled.");
+            }
+            return code.Trim();
+        }
+    }
+}

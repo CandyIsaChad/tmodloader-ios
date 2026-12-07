@@ -103,6 +103,16 @@ jobs:
           echo "==> Checking exported tml_txm symbols in host executable:"
           nm -gU "$APP_DIR/tModLoaderProbe" | grep tml_
 
+          echo "==> Checking SteamKit2 & MonoMod managed assemblies in dotnet/:"
+          for req in SteamKit2.dll ZstdSharp.dll protobuf-net.dll System.IO.Hashing.dll MonoMod.RuntimeDetour.dll; do
+            if [ ! -f "$APP_DIR/dotnet/$req" ]; then
+              echo "MISSING REQUIRED ASSEMBLY: $APP_DIR/dotnet/$req"
+              ls -la build/managed-probe/
+              exit 1
+            fi
+            ls -lh "$APP_DIR/dotnet/$req"
+          done
+
           echo "==> Signing Frameworks and App Bundle:"
           codesign --force --sign - --timestamp=none "$APP_DIR/Frameworks/"*.dylib
           codesign --force --sign - --timestamp=none "$APP_DIR"

@@ -36,14 +36,24 @@ typedef int (*coreclr_create_delegate_fn)(
 
 typedef int (*managed_run_core_tests_fn)(void *log_fn_ptr, const char *plugins_dir);
 typedef int (*managed_run_monomod_test_fn)(void *log_fn_ptr);
+typedef int (*managed_steam_init_fn)(const char *docs_dir, void *log_fn_ptr, void *event_fn_ptr, void *prompt_fn_ptr);
+typedef int (*managed_steam_dispatch_fn)(const char *cmd_name, const char *json_args);
+
+typedef void (*steam_boot_done_cb)(bool ok);
 
 static atomic_bool g_clr_busy = false;
 static bool g_clr_initialized = false;
+static bool g_steam_initialized = false;
 static void *g_clr_lib = NULL;
 static void *g_host_handle = NULL;
 static unsigned int g_domain_id = 0;
 static coreclr_create_delegate_fn g_create_delegate = NULL;
 static NSString *g_plugins_dir = nil;
+
+static managed_steam_init_fn g_steam_init = NULL;
+static managed_steam_dispatch_fn g_steam_dispatch = NULL;
+static coreclr_steam_event_cb g_steam_event_cb = NULL;
+static coreclr_steam_prompt_cb g_steam_prompt_cb = NULL;
 
 static void coreclr_error_writer(const char *message) {
     char buf[1024];
@@ -55,7 +65,44 @@ static void managed_trace_log(const char *message) {
     crash_trace_step(message ? message : "(null)");
 }
 
-static bool spawn_8mb_thread(void *(*fn)(void *)) {
+static void steam_event_trampoline(const char *event_type, const char *json_payload) {
+    coreclr_steam_event_cb cb = g_steam_event_cb;
+    if (!cb) {
+        return;
+    }
+    /* Copy UTF-8 buffers before crossing async dispatch boundary. */
+    NSString *typeCopy = event_type ? [NSString stringWithUTF8String:event_type] : @"";
+    NSString *jsonCopy = json_payload ? [NSString stringWithUTF8String:json_payload] : @"{}";
+    if (!typeCopy) typeCopy = @"";
+    if (!jsonCopy) jsonCopy = @"{}";
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        coreclr_steam_event_cb activeCb = g_steam_event_cb;
+        if (activeCb) {
+            activeCb(typeCopy.UTF8String, jsonCopy.UTF8String);
+        }
+    });
+}
+
+static void steam_prompt_trampoline(const char *title, const char *message, int request_id) {
+    coreclr_steam_prompt_cb cb = g_steam_prompt_cb;
+    if (!cb) {
+        return;
+    }
+    NSString *titleCopy = title ? [NSString stringWithUTF8String:title] : @"Input Required";
+    NSString *msgCopy = message ? [NSString stringWithUTF8String:message] : @"";
+    if (!titleCopy) titleCopy = @"Input Required";
+    if (!msgCopy) msgCopy = @"";
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        coreclr_steam_prompt_cb activeCb = g_steam_prompt_cb;
+        if (activeCb) {
+            activeCb(titleCopy.UTF8String, msgCopy.UTF8String, request_id);
+        }
+    });
+}
+
+static bool spawn_8mb_thread(void *(*fn)(void *), void *ctx) {
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) != 0) {
         return false;
@@ -64,7 +111,7 @@ static bool spawn_8mb_thread(void *(*fn)(void *)) {
     pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
 
     pthread_t tid;
-    int rc = pthread_create(&tid, &attr, fn, NULL);
+    int rc = pthread_create(&tid, &attr, fn, ctx);
     pthread_attr_destroy(&attr);
     return rc == 0;
 }
@@ -101,162 +148,231 @@ static NSString *build_tpa_list(NSString *frameworksDir, NSString *dotnetDir, NS
     return [paths componentsJoinedByString:@":"];
 }
 
+static bool ensure_coreclr_booted(void) {
+    if (g_clr_initialized) {
+        return true;
+    }
+
+    char msg[1024];
+    crash_trace_reset();
+    crash_trace_capture_stdio();
+
+    const size_t total_pool = 64u * 1024u * 1024u;
+    const size_t clr_pool = 56u * 1024u * 1024u;
+    const size_t tramp_pool = total_pool - clr_pool;
+
+    void *rx = NULL;
+    void *rw = NULL;
+    double ms = 0.0;
+    char err_buf[512];
+
+    crash_trace_step("[STEP 1] Acquiring 64 MiB TXM JIT pool via JIT26 + vm_remap...");
+    if (!jit_txm_acquire_pool(total_pool, &rx, &rw, &ms, err_buf, sizeof(err_buf))) {
+        crash_trace_step(err_buf);
+        crash_trace_step("[CLR] Hint: If you ran 'Test JIT26' earlier, it detached StikDebug. Tap 'Attach StikDebug' first.");
+        return false;
+    }
+
+    crash_trace_set_txm_range(rx, rw, total_pool);
+    snprintf(
+        msg,
+        sizeof(msg),
+        "[STEP 2] Acquired 64 MiB TXM pool in %.1f ms (rx=%p rw=%p; 56 MiB CLR / 8 MiB tramp)",
+        ms,
+        rx,
+        rw
+    );
+    crash_trace_step(msg);
+
+    jit_txm_set_trampoline_region((uint8_t *)rx + clr_pool, (uint8_t *)rw + clr_pool, tramp_pool);
+
+    NSBundle *bundle = [NSBundle mainBundle];
+    NSString *frameworksDir = bundle.privateFrameworksPath ?: [bundle.bundlePath stringByAppendingPathComponent:@"Frameworks"];
+    NSString *resourceDir = bundle.resourcePath ?: bundle.bundlePath;
+    NSString *dotnetDir = [resourceDir stringByAppendingPathComponent:@"dotnet"];
+    g_plugins_dir = [dotnetDir stringByAppendingPathComponent:@"plugins"];
+
+    NSString *coreclrPath = [frameworksDir stringByAppendingPathComponent:@"libcoreclr.dylib"];
+    snprintf(msg, sizeof(msg), "[STEP 3a] frameworksDir=%s", frameworksDir.UTF8String);
+    crash_trace_step(msg);
+    snprintf(msg, sizeof(msg), "[STEP 3b] dotnetDir=%s", dotnetDir.UTF8String);
+    crash_trace_step(msg);
+
+    if (![[NSFileManager defaultManager] fileExistsAtPath:coreclrPath]) {
+        snprintf(msg, sizeof(msg), "[CLR] Missing %s", coreclrPath.UTF8String);
+        crash_trace_step(msg);
+        return false;
+    }
+
+    NSString *probeDll = [dotnetDir stringByAppendingPathComponent:@"ManagedProbe.dll"];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:probeDll]) {
+        snprintf(msg, sizeof(msg), "[CLR] Missing %s", probeDll.UTF8String);
+        crash_trace_step(msg);
+        return false;
+    }
+
+    snprintf(msg, sizeof(msg), "[STEP 3c] dlopen(%s)...", coreclrPath.UTF8String);
+    crash_trace_step(msg);
+
+    g_clr_lib = dlopen(coreclrPath.UTF8String, RTLD_NOW | RTLD_GLOBAL);
+    if (!g_clr_lib) {
+        snprintf(msg, sizeof(msg), "[CLR] dlopen(libcoreclr.dylib) failed: %s", dlerror());
+        crash_trace_step(msg);
+        return false;
+    }
+
+    snprintf(msg, sizeof(msg), "[STEP 4] dlopen succeeded handle=%p", g_clr_lib);
+    crash_trace_step(msg);
+
+    coreclr_txm_set_jit_pool_fn set_pool = (coreclr_txm_set_jit_pool_fn)dlsym(g_clr_lib, "coreclr_txm_set_jit_pool");
+    coreclr_set_error_writer_fn set_err_writer = (coreclr_set_error_writer_fn)dlsym(g_clr_lib, "coreclr_set_error_writer");
+    coreclr_initialize_fn clr_init = (coreclr_initialize_fn)dlsym(g_clr_lib, "coreclr_initialize");
+    g_create_delegate = (coreclr_create_delegate_fn)dlsym(g_clr_lib, "coreclr_create_delegate");
+
+    snprintf(
+        msg,
+        sizeof(msg),
+        "[STEP 5] dlsym: set_pool=%p set_err=%p init=%p create_del=%p",
+        (void *)set_pool,
+        (void *)set_err_writer,
+        (void *)clr_init,
+        (void *)g_create_delegate
+    );
+    crash_trace_step(msg);
+
+    if (!set_pool || !clr_init || !g_create_delegate) {
+        crash_trace_step("[CLR] Missing required CoreCLR symbol(s)!");
+        return false;
+    }
+
+    set_pool(rx, rw, clr_pool);
+    if (set_err_writer) {
+        set_err_writer(coreclr_error_writer);
+    }
+
+    setenv("DOTNET_EnableDiagnostics", "0", 1);
+    setenv("DOTNET_EnableWriteXorExecute", "1", 1);
+    setenv("DOTNET_GCHeapHardLimit", "0x100000000", 1);
+    setenv("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "0", 1);
+    setenv("DOTNET_ReadyToRun", "0", 1);
+    setenv("DOTNET_TieredCompilation", "0", 1);
+    crash_trace_step("[STEP 6] TXM pool set, error writer set, env vars configured.");
+
+    NSUInteger tpaCount = 0;
+    NSString *tpaList = build_tpa_list(frameworksDir, dotnetDir, &tpaCount);
+    NSString *nativeSearchDirs = [NSString stringWithFormat:@"%@:%@", frameworksDir, dotnetDir];
+    const char *exePath = bundle.executablePath.UTF8String ?: "tModLoaderProbe";
+
+    snprintf(msg, sizeof(msg), "[STEP 7] TPA=%lu assemblies, exePath=%s", (unsigned long)tpaCount, exePath);
+    crash_trace_step(msg);
+
+    const char *keys[] = {
+        "TRUSTED_PLATFORM_ASSEMBLIES",
+        "APP_PATHS",
+        "NATIVE_DLL_SEARCH_DIRECTORIES",
+        "System.Runtime.EnableWriteXorExecute"
+    };
+    const char *values[] = {
+        tpaList.UTF8String,
+        dotnetDir.UTF8String,
+        nativeSearchDirs.UTF8String,
+        "1"
+    };
+
+    crash_trace_step("[STEP 8] Calling coreclr_initialize...");
+    int hr = clr_init(
+        exePath,
+        "tModLoaderProbe",
+        4,
+        keys,
+        values,
+        &g_host_handle,
+        &g_domain_id
+    );
+    snprintf(msg, sizeof(msg), "[STEP 9] coreclr_initialize returned hr=0x%08x (domain=%u)", (unsigned)hr, g_domain_id);
+    crash_trace_step(msg);
+
+    if (hr < 0) {
+        return false;
+    }
+
+    g_clr_initialized = true;
+    return true;
+}
+
+static bool ensure_steam_bridge_initialized(void) {
+    if (!g_clr_initialized || !g_create_delegate) {
+        return false;
+    }
+
+    char msg[256];
+    if (!g_steam_init) {
+        void *initPtr = NULL;
+        int hr = g_create_delegate(
+            g_host_handle,
+            g_domain_id,
+            "ManagedProbe",
+            "ManagedProbe.SteamBridge",
+            "Initialize",
+            &initPtr
+        );
+        if (hr < 0 || !initPtr) {
+            snprintf(msg, sizeof(msg), "[SteamBridge] create_delegate(Initialize) failed: hr=0x%08x", (unsigned)hr);
+            crash_trace_step(msg);
+            return false;
+        }
+        g_steam_init = (managed_steam_init_fn)initPtr;
+    }
+
+    if (!g_steam_dispatch) {
+        void *dispPtr = NULL;
+        int hr = g_create_delegate(
+            g_host_handle,
+            g_domain_id,
+            "ManagedProbe",
+            "ManagedProbe.SteamBridge",
+            "DispatchCommand",
+            &dispPtr
+        );
+        if (hr < 0 || !dispPtr) {
+            snprintf(msg, sizeof(msg), "[SteamBridge] create_delegate(DispatchCommand) failed: hr=0x%08x", (unsigned)hr);
+            crash_trace_step(msg);
+            return false;
+        }
+        g_steam_dispatch = (managed_steam_dispatch_fn)dispPtr;
+    }
+
+    char os_ver[64];
+    char docs_dir[1024];
+    hud_get_ios_info(os_ver, sizeof(os_ver), docs_dir, sizeof(docs_dir));
+
+    int rc = g_steam_init(
+        docs_dir,
+        (void *)&managed_trace_log,
+        (void *)&steam_event_trampoline,
+        (void *)&steam_prompt_trampoline
+    );
+    if (rc != 0) {
+        snprintf(msg, sizeof(msg), "[SteamBridge] Initialize returned %d", rc);
+        crash_trace_step(msg);
+        return false;
+    }
+
+    g_steam_initialized = true;
+    return true;
+}
+
 static void *boot_coreclr_worker(void *arg) {
     (void)arg;
     @autoreleasepool {
-        char msg[1024];
-        crash_trace_reset();
-        crash_trace_capture_stdio();
-
-        if (g_clr_initialized) {
+        char msg[256];
+        bool already = g_clr_initialized;
+        if (!ensure_coreclr_booted()) {
+            atomic_store(&g_clr_busy, false);
+            return NULL;
+        }
+        if (already) {
             crash_trace_step("[STEP 0] CoreCLR already initialized. Running ManagedProbe core tests...");
-        } else {
-            const size_t total_pool = 64u * 1024u * 1024u;
-            const size_t clr_pool = 56u * 1024u * 1024u;
-            const size_t tramp_pool = total_pool - clr_pool;
-
-            void *rx = NULL;
-            void *rw = NULL;
-            double ms = 0.0;
-            char err_buf[512];
-
-            crash_trace_step("[STEP 1] Acquiring 64 MiB TXM JIT pool via JIT26 + vm_remap...");
-            if (!jit_txm_acquire_pool(total_pool, &rx, &rw, &ms, err_buf, sizeof(err_buf))) {
-                crash_trace_step(err_buf);
-                crash_trace_step("[CLR] Hint: If you ran 'Test JIT26' earlier, it detached StikDebug. Tap 'Attach StikDebug' first.");
-                atomic_store(&g_clr_busy, false);
-                return NULL;
-            }
-
-            crash_trace_set_txm_range(rx, rw, total_pool);
-            snprintf(
-                msg,
-                sizeof(msg),
-                "[STEP 2] Acquired 64 MiB TXM pool in %.1f ms (rx=%p rw=%p; 56 MiB CLR / 8 MiB tramp)",
-                ms,
-                rx,
-                rw
-            );
-            crash_trace_step(msg);
-
-            jit_txm_set_trampoline_region((uint8_t *)rx + clr_pool, (uint8_t *)rw + clr_pool, tramp_pool);
-
-            NSBundle *bundle = [NSBundle mainBundle];
-            NSString *frameworksDir = bundle.privateFrameworksPath ?: [bundle.bundlePath stringByAppendingPathComponent:@"Frameworks"];
-            NSString *resourceDir = bundle.resourcePath ?: bundle.bundlePath;
-            NSString *dotnetDir = [resourceDir stringByAppendingPathComponent:@"dotnet"];
-            g_plugins_dir = [dotnetDir stringByAppendingPathComponent:@"plugins"];
-
-            NSString *coreclrPath = [frameworksDir stringByAppendingPathComponent:@"libcoreclr.dylib"];
-            snprintf(msg, sizeof(msg), "[STEP 3a] frameworksDir=%s", frameworksDir.UTF8String);
-            crash_trace_step(msg);
-            snprintf(msg, sizeof(msg), "[STEP 3b] dotnetDir=%s", dotnetDir.UTF8String);
-            crash_trace_step(msg);
-
-            if (![[NSFileManager defaultManager] fileExistsAtPath:coreclrPath]) {
-                snprintf(msg, sizeof(msg), "[CLR] Missing %s", coreclrPath.UTF8String);
-                crash_trace_step(msg);
-                atomic_store(&g_clr_busy, false);
-                return NULL;
-            }
-
-            NSString *probeDll = [dotnetDir stringByAppendingPathComponent:@"ManagedProbe.dll"];
-            if (![[NSFileManager defaultManager] fileExistsAtPath:probeDll]) {
-                snprintf(msg, sizeof(msg), "[CLR] Missing %s", probeDll.UTF8String);
-                crash_trace_step(msg);
-                atomic_store(&g_clr_busy, false);
-                return NULL;
-            }
-
-            snprintf(msg, sizeof(msg), "[STEP 3c] dlopen(%s)...", coreclrPath.UTF8String);
-            crash_trace_step(msg);
-
-            g_clr_lib = dlopen(coreclrPath.UTF8String, RTLD_NOW | RTLD_GLOBAL);
-            if (!g_clr_lib) {
-                snprintf(msg, sizeof(msg), "[CLR] dlopen(libcoreclr.dylib) failed: %s", dlerror());
-                crash_trace_step(msg);
-                atomic_store(&g_clr_busy, false);
-                return NULL;
-            }
-
-            snprintf(msg, sizeof(msg), "[STEP 4] dlopen succeeded handle=%p", g_clr_lib);
-            crash_trace_step(msg);
-
-            coreclr_txm_set_jit_pool_fn set_pool = (coreclr_txm_set_jit_pool_fn)dlsym(g_clr_lib, "coreclr_txm_set_jit_pool");
-            coreclr_set_error_writer_fn set_err_writer = (coreclr_set_error_writer_fn)dlsym(g_clr_lib, "coreclr_set_error_writer");
-            coreclr_initialize_fn clr_init = (coreclr_initialize_fn)dlsym(g_clr_lib, "coreclr_initialize");
-            g_create_delegate = (coreclr_create_delegate_fn)dlsym(g_clr_lib, "coreclr_create_delegate");
-
-            snprintf(
-                msg,
-                sizeof(msg),
-                "[STEP 5] dlsym: set_pool=%p set_err=%p init=%p create_del=%p",
-                (void *)set_pool,
-                (void *)set_err_writer,
-                (void *)clr_init,
-                (void *)g_create_delegate
-            );
-            crash_trace_step(msg);
-
-            if (!set_pool || !clr_init || !g_create_delegate) {
-                crash_trace_step("[CLR] Missing required CoreCLR symbol(s)!");
-                atomic_store(&g_clr_busy, false);
-                return NULL;
-            }
-
-            set_pool(rx, rw, clr_pool);
-            if (set_err_writer) {
-                set_err_writer(coreclr_error_writer);
-            }
-
-            setenv("DOTNET_EnableDiagnostics", "0", 1);
-            setenv("DOTNET_EnableWriteXorExecute", "1", 1);
-            setenv("DOTNET_GCHeapHardLimit", "0x100000000", 1);
-            setenv("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "0", 1);
-            setenv("DOTNET_ReadyToRun", "0", 1);
-            setenv("DOTNET_TieredCompilation", "0", 1);
-            crash_trace_step("[STEP 6] TXM pool set, error writer set, env vars configured.");
-
-            NSUInteger tpaCount = 0;
-            NSString *tpaList = build_tpa_list(frameworksDir, dotnetDir, &tpaCount);
-            NSString *nativeSearchDirs = [NSString stringWithFormat:@"%@:%@", frameworksDir, dotnetDir];
-            const char *exePath = bundle.executablePath.UTF8String ?: "tModLoaderProbe";
-
-            snprintf(msg, sizeof(msg), "[STEP 7] TPA=%lu assemblies, exePath=%s", (unsigned long)tpaCount, exePath);
-            crash_trace_step(msg);
-
-            const char *keys[] = {
-                "TRUSTED_PLATFORM_ASSEMBLIES",
-                "APP_PATHS",
-                "NATIVE_DLL_SEARCH_DIRECTORIES",
-                "System.Runtime.EnableWriteXorExecute"
-            };
-            const char *values[] = {
-                tpaList.UTF8String,
-                dotnetDir.UTF8String,
-                nativeSearchDirs.UTF8String,
-                "1"
-            };
-
-            crash_trace_step("[STEP 8] Calling coreclr_initialize...");
-            int hr = clr_init(
-                exePath,
-                "tModLoaderProbe",
-                4,
-                keys,
-                values,
-                &g_host_handle,
-                &g_domain_id
-            );
-            snprintf(msg, sizeof(msg), "[STEP 9] coreclr_initialize returned hr=0x%08x (domain=%u)", (unsigned)hr, g_domain_id);
-            crash_trace_step(msg);
-
-            if (hr < 0) {
-                atomic_store(&g_clr_busy, false);
-                return NULL;
-            }
-
-            g_clr_initialized = true;
         }
 
         crash_trace_step("[STEP 10] Calling coreclr_create_delegate(RunCoreTests)...");
@@ -325,13 +441,40 @@ static void *test_monomod_worker(void *arg) {
     return NULL;
 }
 
+static void *boot_and_init_steam_worker(void *arg) {
+    steam_boot_done_cb done_cb = (steam_boot_done_cb)arg;
+    bool ok = false;
+    @autoreleasepool {
+        if (ensure_coreclr_booted()) {
+            ok = ensure_steam_bridge_initialized();
+        }
+    }
+
+    atomic_store(&g_clr_busy, false);
+    if (done_cb) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            done_cb(ok);
+        });
+    }
+    return NULL;
+}
+
+bool coreclr_host_is_ready(void) {
+    return g_clr_initialized;
+}
+
+void coreclr_host_set_steam_callbacks(coreclr_steam_event_cb on_event, coreclr_steam_prompt_cb on_prompt) {
+    g_steam_event_cb = on_event;
+    g_steam_prompt_cb = on_prompt;
+}
+
 void coreclr_host_boot_async(void) {
     bool expected = false;
     if (!atomic_compare_exchange_strong(&g_clr_busy, &expected, true)) {
         hud_log("[CLR] Another CoreCLR task is already running...");
         return;
     }
-    if (!spawn_8mb_thread(boot_coreclr_worker)) {
+    if (!spawn_8mb_thread(boot_coreclr_worker, NULL)) {
         atomic_store(&g_clr_busy, false);
         hud_log("[CLR] Failed to spawn 8 MiB CoreCLR worker thread.");
     }
@@ -343,8 +486,62 @@ void coreclr_host_test_monomod_async(void) {
         hud_log("[MonoMod] Another CoreCLR task is already running...");
         return;
     }
-    if (!spawn_8mb_thread(test_monomod_worker)) {
+    if (!spawn_8mb_thread(test_monomod_worker, NULL)) {
         atomic_store(&g_clr_busy, false);
         hud_log("[MonoMod] Failed to spawn 8 MiB MonoMod worker thread.");
     }
+}
+
+void coreclr_host_boot_and_init_steam_async(void (*on_done)(bool ok)) {
+    if (g_clr_initialized && g_steam_initialized && g_steam_dispatch) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            bool ok = ensure_steam_bridge_initialized();
+            if (on_done) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    on_done(ok);
+                });
+            }
+        });
+        return;
+    }
+
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&g_clr_busy, &expected, true)) {
+        hud_log("[Steam] CoreCLR worker is busy; retrying shortly...");
+        if (on_done) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                on_done(false);
+            });
+        }
+        return;
+    }
+
+    if (!spawn_8mb_thread(boot_and_init_steam_worker, (void *)on_done)) {
+        atomic_store(&g_clr_busy, false);
+        hud_log("[Steam] Failed to spawn 8 MiB SteamBridge worker thread.");
+        if (on_done) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                on_done(false);
+            });
+        }
+    }
+}
+
+void coreclr_host_steam_command(const char *cmd, const char *json_args) {
+    if (!g_clr_initialized || !g_steam_initialized || !g_steam_dispatch) {
+        hud_log("[SteamBridge] Runtime is not ready yet. Boot CoreCLR / attach StikDebug first.");
+        return;
+    }
+
+    NSString *cmdCopy = cmd ? [NSString stringWithUTF8String:cmd] : @"";
+    NSString *argsCopy = json_args ? [NSString stringWithUTF8String:json_args] : @"{}";
+    if (!cmdCopy) cmdCopy = @"";
+    if (!argsCopy) argsCopy = @"{}";
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        managed_steam_dispatch_fn dispatchFn = g_steam_dispatch;
+        if (dispatchFn) {
+            dispatchFn(cmdCopy.UTF8String, argsCopy.UTF8String);
+        }
+    });
 }
