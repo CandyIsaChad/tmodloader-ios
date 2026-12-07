@@ -566,6 +566,45 @@ public static class TmlIosHost
             ?.GetProperty("NativePlatformDir", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
             ?.GetGetMethod(nonPublic: true);
         AddHook(nativePlatformDirGetter, new Func<Func<string>, string>(orig => "OSX"), "MonoLaunch.get_NativePlatformDir");
+
+        // 9. LoaderUtils.ResetStaticMembers: .NET 12 InvokerEmitUtil emits illegal `newobj` for .cctor on non-abstract classes (like ItemID.Sets).
+        Type? loaderUtilsType = tml.GetType("Terraria.ModLoader.Core.LoaderUtils", throwOnError: false);
+        MethodInfo? resetStatic = loaderUtilsType?.GetMethod("ResetStaticMembers", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static, null, new[] { typeof(Type), typeof(bool) }, null);
+        AddHook(resetStatic, new Action<Action<Type, bool>, Type, bool>((orig, type, recursive) =>
+        {
+            ResetStaticMembersSafe(type, recursive);
+        }), "LoaderUtils.ResetStaticMembers");
+    }
+
+    private static void ResetStaticMembersSafe(Type? type, bool recursive)
+    {
+        if (type == null)
+        {
+            return;
+        }
+
+        ConstructorInfo? cctor = type.TypeInitializer;
+        if (cctor != null)
+        {
+            InvokeStaticConstructorDirect(type, cctor);
+        }
+
+        if (recursive)
+        {
+            foreach (Type nestedType in type.GetNestedTypes())
+            {
+                ResetStaticMembersSafe(nestedType, recursive);
+            }
+        }
+    }
+
+    private static unsafe void InvokeStaticConstructorDirect(Type type, ConstructorInfo cctor)
+    {
+        // Ensure CoreCLR initializes static storage and class state before calling .cctor directly.
+        RuntimeHelpers.RunClassConstructor(type.TypeHandle);
+        RuntimeHelpers.PrepareMethod(cctor.MethodHandle);
+        IntPtr fnPtr = cctor.MethodHandle.GetFunctionPointer();
+        ((delegate*<void>)fnPtr)();
     }
 
     private static void RunStaticInitializersSafe(Type[] types)
