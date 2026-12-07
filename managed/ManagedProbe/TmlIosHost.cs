@@ -58,25 +58,11 @@ public static class TmlIosHost
     private static PropertyInfo? s_displayModeWidthProp;
     private static PropertyInfo? s_displayModeHeightProp;
 
-    private static FieldInfo? s_mouseWindowWField;
-    private static FieldInfo? s_mouseWindowHField;
-    private static MethodInfo? s_mouseOnClickedMethod;
-    private static float s_dsCursorX = -1f;
-    private static float s_dsCursorY = -1f;
-    private static int s_lastSdlMouseX = int.MinValue;
-    private static int s_lastSdlMouseY = int.MinValue;
-    private static bool s_touchpadActive;
-    private static bool s_prevDsLeft;
-    private static bool s_prevDsRight;
-
     [ThreadStatic]
     private static bool s_suppressFatalExit;
 
     [DllImport("__Internal", CallingConvention = CallingConvention.Cdecl)]
     private static extern void tml_get_native_screen_pixels(out int w, out int h, out float scale);
-
-    [DllImport("__Internal", CallingConvention = CallingConvention.Cdecl)]
-    private static extern int tml_dualsense_poll_touchpad(out float dx, out float dy, out int left, out int right, out int touching);
 
     public static int Prepare(IntPtr docsDirPtr, IntPtr frameworksDirPtr, IntPtr logFnPtr)
     {
@@ -622,11 +608,11 @@ public static class TmlIosHost
             ResetStaticMembersSafe(type, recursive);
         }), "LoaderUtils.ResetStaticMembers");
 
-        // 10. Unlock native iPad Retina resolutions and DualSense touchpad cursor via FNA & Main hooks.
-        InstallFnaResolutionAndInputHooks();
+        // 10. Unlock native iPad Retina resolutions via FNA & Main hooks.
+        InstallFnaResolutionHooks();
     }
 
-    private static void InstallFnaResolutionAndInputHooks()
+    private static void InstallFnaResolutionHooks()
     {
         s_mainType = s_tmlAssembly?.GetType("Terraria.Main", throwOnError: false);
         if (s_mainType != null)
@@ -650,7 +636,7 @@ public static class TmlIosHost
         }
         catch (Exception ex)
         {
-            Log($"[TmlHost] Warning: Could not load FNA assembly for resolution/touchpad hooks: {ex.Message}");
+            Log($"[TmlHost] Warning: Could not load FNA assembly for resolution hooks: {ex.Message}");
             return;
         }
 
@@ -700,36 +686,6 @@ public static class TmlIosHost
                     c.Emit(OpCodes.Castclass, il.Import(s_displayModeType));
                     c.Emit(OpCodes.Ret);
                 }, "SDL2_FNAPlatform.GetCurrentDisplayMode");
-            }
-
-            Type? mouseType = fnaAsm.GetType("Microsoft.Xna.Framework.Input.Mouse", throwOnError: false);
-            if (mouseType != null)
-            {
-                s_mouseWindowWField = mouseType.GetField("INTERNAL_WindowWidth", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
-                s_mouseWindowHField = mouseType.GetField("INTERNAL_WindowHeight", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
-                s_mouseOnClickedMethod = mouseType.GetMethod("INTERNAL_onClicked", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static, null, new[] { typeof(int) }, null);
-            }
-
-            MethodInfo? getMouseState = fnaPlatform
-                .GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
-                .FirstOrDefault(m => string.Equals(m.Name, "GetMouseState", StringComparison.Ordinal) && m.GetParameters().Length == 8);
-            MethodInfo? applyTouchpad = typeof(TmlIosHost).GetMethod(nameof(ApplyDualSenseTouchpadMouse), BindingFlags.Public | BindingFlags.Static);
-            if (getMouseState != null && applyTouchpad != null)
-            {
-                AddILHook(getMouseState, il =>
-                {
-                    var c = new ILCursor(il);
-                    while (c.TryGotoNext(MoveType.Before, instr => instr.OpCode == OpCodes.Ret))
-                    {
-                        c.Emit(OpCodes.Ldarg_0);
-                        c.Emit(OpCodes.Ldarg_1);
-                        c.Emit(OpCodes.Ldarg_2);
-                        c.Emit(OpCodes.Ldarg_3);
-                        c.Emit(OpCodes.Ldarg_S, il.Method.Parameters[5]);
-                        c.Emit(OpCodes.Call, applyTouchpad);
-                        c.Index++;
-                    }
-                }, "SDL2_FNAPlatform.GetMouseState");
             }
         }
     }
@@ -843,71 +799,6 @@ public static class TmlIosHost
                 modeList.Add(entry.Mode);
             }
         }
-    }
-
-    public static void ApplyDualSenseTouchpadMouse(IntPtr window, ref int x, ref int y, ref int left, ref int right)
-    {
-        if (tml_dualsense_poll_touchpad(out float dx, out float dy, out int dsLeft, out int dsRight, out _) == 0)
-        {
-            s_touchpadActive = false;
-            s_prevDsLeft = false;
-            s_prevDsRight = false;
-            return;
-        }
-
-        int winW = s_mouseWindowWField?.GetValue(null) is int ww && ww > 0 ? ww : 1376;
-        int winH = s_mouseWindowHField?.GetValue(null) is int wh && wh > 0 ? wh : 1032;
-
-        if (s_dsCursorX < 0f || s_dsCursorY < 0f)
-        {
-            s_dsCursorX = winW * 0.5f;
-            s_dsCursorY = winH * 0.5f;
-        }
-
-        if (s_lastSdlMouseX != int.MinValue &&
-            (x != s_lastSdlMouseX || y != s_lastSdlMouseY || left != 0 || right != 0))
-        {
-            s_dsCursorX = Math.Clamp(x, 0, Math.Max(1, winW - 1));
-            s_dsCursorY = Math.Clamp(y, 0, Math.Max(1, winH - 1));
-            s_touchpadActive = false;
-        }
-
-        s_lastSdlMouseX = x;
-        s_lastSdlMouseY = y;
-
-        if (dx != 0f || dy != 0f || dsLeft != 0 || dsRight != 0)
-        {
-            s_touchpadActive = true;
-            s_dsCursorX = Math.Clamp(s_dsCursorX + dx, 0f, Math.Max(1, winW - 1));
-            s_dsCursorY = Math.Clamp(s_dsCursorY + dy, 0f, Math.Max(1, winH - 1));
-        }
-
-        if (s_touchpadActive)
-        {
-            x = (int)MathF.Round(s_dsCursorX);
-            y = (int)MathF.Round(s_dsCursorY);
-
-            if (dsLeft != 0)
-            {
-                left = 1;
-                if (!s_prevDsLeft)
-                {
-                    s_mouseOnClickedMethod?.Invoke(null, new object[] { 0 });
-                }
-            }
-
-            if (dsRight != 0)
-            {
-                right = 1;
-                if (!s_prevDsRight)
-                {
-                    s_mouseOnClickedMethod?.Invoke(null, new object[] { 2 });
-                }
-            }
-        }
-
-        s_prevDsLeft = dsLeft != 0;
-        s_prevDsRight = dsRight != 0;
     }
 
     private static void SetStaticMember<T>(Type type, string name, T value)

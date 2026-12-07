@@ -42,7 +42,6 @@ targets:
           - "-Wl,-u,_tml_txm_flush_icache"
           - "-Wl,-u,_tml_probe_https"
           - "-Wl,-u,_tml_get_native_screen_pixels"
-          - "-Wl,-u,_tml_dualsense_poll_touchpad"
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
           - "@executable_path/Frameworks"
