@@ -62,7 +62,7 @@ if [ ! -d "$SRC_DIR/sdl2-compat" ]; then
     git clone --depth 1 --branch "$SDL2_COMPAT_TAG" https://github.com/libsdl-org/sdl2-compat.git "$SRC_DIR/sdl2-compat"
 fi
 
-python3 - "$SRC_DIR/sdl2-compat/CMakeLists.txt" "$SRC_DIR/sdl2-compat/src/sdl2_compat_objc.m" "$SRC_DIR/sdl2-compat/src/sdl2_protos.h" "$SRC_DIR/sdl2-compat/src/sdl3_syms.h" << 'PYEOF'
+python3 - "$SRC_DIR/sdl2-compat/CMakeLists.txt" "$SRC_DIR/sdl2-compat/src/sdl2_compat_objc.m" "$SRC_DIR/sdl2-compat/src/sdl2_protos.h" "$SRC_DIR/sdl2-compat/src/sdl3_syms.h" "$SRC_DIR/sdl2-compat/src/sdl2_compat.c" << 'PYEOF'
 import pathlib, sys
 
 cmake_path = pathlib.Path(sys.argv[1])
@@ -142,6 +142,35 @@ if new_sym not in syms_txt:
         raise RuntimeError("SetiOSEventPump anchor not found in sdl3_syms.h")
     syms_txt = syms_txt.replace(old_sym, new_sym, 1)
     syms_path.write_text(syms_txt)
+
+compat_path = pathlib.Path(sys.argv[5])
+compat_txt = compat_path.read_text()
+old_gl = "#include <SDL3/SDL_opengl.h>\n#include <SDL3/SDL_opengl_glext.h>"
+new_gl = """#ifdef SDL_PLATFORM_IOS
+#ifndef GLAPIENTRY
+#define GLAPIENTRY
+#endif
+typedef unsigned int GLenum;
+typedef unsigned int GLuint;
+#ifndef GL_TEXTURE0
+#define GL_TEXTURE0 0x84C0
+#define GL_TEXTURE1 0x84C1
+#define GL_TEXTURE2 0x84C2
+#endif
+#ifndef GL_TEXTURE0_ARB
+#define GL_TEXTURE0_ARB 0x84C0
+#define GL_TEXTURE1_ARB 0x84C1
+#define GL_TEXTURE2_ARB 0x84C2
+#endif
+#else
+#include <SDL3/SDL_opengl.h>
+#include <SDL3/SDL_opengl_glext.h>
+#endif"""
+if "#ifdef SDL_PLATFORM_IOS\n#ifndef GLAPIENTRY" not in compat_txt:
+    if old_gl not in compat_txt:
+        raise RuntimeError("SDL_opengl include anchor not found in sdl2_compat.c")
+    compat_txt = compat_txt.replace(old_gl, new_gl, 1)
+    compat_path.write_text(compat_txt)
 PYEOF
 
 cmake -S "$SRC_DIR/sdl2-compat" -B "$BUILD_DIR/sdl2-compat" -G Ninja \
@@ -156,7 +185,7 @@ cmake -S "$SRC_DIR/sdl2-compat" -B "$BUILD_DIR/sdl2-compat" -G Ninja \
     -DSDL2COMPAT_X11=OFF \
     -DSDL3_INCLUDE_DIRS="$INSTALL_DIR/include"
 
-cmake --build "$BUILD_DIR/sdl2-compat"
+cmake --build "$BUILD_DIR/sdl2-compat" --target SDL2
 
 REAL_SDL2=$(find "$BUILD_DIR/sdl2-compat" -maxdepth 2 -name "libSDL2*.dylib" -type f | head -n 1)
 if [ -z "$REAL_SDL2" ]; then
