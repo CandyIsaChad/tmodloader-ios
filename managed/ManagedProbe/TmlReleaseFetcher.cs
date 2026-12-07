@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
 
@@ -115,7 +116,11 @@ internal static class TmlReleaseFetcher
         Directory.CreateDirectory(installDir);
         Directory.CreateDirectory(downloadsDir);
 
-        using var http = new HttpClient
+        using var http = new HttpClient(new SocketsHttpHandler
+        {
+            AutomaticDecompression = DecompressionMethods.All,
+            ConnectTimeout = TimeSpan.FromSeconds(15),
+        })
         {
             Timeout = TimeSpan.FromMinutes(10),
         };

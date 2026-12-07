@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
+using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -836,7 +837,14 @@ internal sealed partial class SteamManager
         string destPath = Path.Combine(itemDir, rawName);
         string tmpPath = destPath + ".tmltmp";
 
-        using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+        using var http = new HttpClient(new SocketsHttpHandler
+        {
+            AutomaticDecompression = DecompressionMethods.All,
+            ConnectTimeout = TimeSpan.FromSeconds(15),
+        })
+        {
+            Timeout = TimeSpan.FromMinutes(10),
+        };
         http.DefaultRequestHeaders.UserAgent.ParseAdd("tModLoader-iOS/0.3");
         using HttpResponseMessage resp = await http.GetAsync(details.file_url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
@@ -1608,8 +1616,10 @@ internal sealed partial class SteamManager
 
             StopClientLocked();
 
-            SteamConfiguration cfg = SteamConfiguration.Create(b =>
-                b.WithProtocolTypes(ProtocolTypes.WebSocket | ProtocolTypes.Tcp));
+            SteamConfiguration cfg = SteamConfiguration.Create(b => b
+                .WithProtocolTypes(ProtocolTypes.WebSocket | ProtocolTypes.Tcp)
+                .WithMachineInfoProvider(new IosMachineInfoProvider(_docsDir))
+                .WithHttpClientFactory(CreateIosHttpClient));
             _steamClient = new SteamClient(cfg);
             _callbackManager = new CallbackManager(_steamClient);
             _steamUser = _steamClient.GetHandler<SteamUser>();
@@ -1929,6 +1939,78 @@ internal sealed partial class SteamManager
                 throw new OperationCanceledException("Steam Guard email code entry cancelled.");
             }
             return code.Trim();
+        }
+    }
+
+    private static HttpClient CreateIosHttpClient(HttpClientPurpose purpose)
+    {
+        var handler = new SocketsHttpHandler
+        {
+            AutomaticDecompression = DecompressionMethods.All,
+            ConnectTimeout = TimeSpan.FromSeconds(15),
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+        };
+        var client = new HttpClient(handler, disposeHandler: true);
+        client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("SteamKit", "3.5.0"));
+        return client;
+    }
+
+    private sealed class IosMachineInfoProvider : IMachineInfoProvider
+    {
+        private readonly byte[] _machineGuid;
+        private readonly byte[] _macAddress;
+        private readonly byte[] _diskId;
+
+        public IosMachineInfoProvider(string docsDir)
+        {
+            byte[] seed = LoadOrCreateSeed(docsDir);
+            _machineGuid = seed;
+            byte[] derived = SHA256.HashData(seed);
+            _macAddress = new byte[6];
+            Array.Copy(derived, 0, _macAddress, 0, 6);
+            _macAddress[0] = (byte)((_macAddress[0] & 0xFE) | 0x02);
+            _diskId = new byte[16];
+            Array.Copy(derived, 6, _diskId, 0, 16);
+        }
+
+        public byte[] GetMachineGuid() => (byte[])_machineGuid.Clone();
+        public byte[] GetMacAddress() => (byte[])_macAddress.Clone();
+        public byte[] GetDiskId() => (byte[])_diskId.Clone();
+
+        private static byte[] LoadOrCreateSeed(string docsDir)
+        {
+            string idPath = Path.Combine(docsDir, ".steamkit_machine_id");
+            try
+            {
+                if (File.Exists(idPath))
+                {
+                    byte[] existing = File.ReadAllBytes(idPath);
+                    if (existing.Length == 16)
+                    {
+                        return existing;
+                    }
+                }
+            }
+            catch
+            {
+                // Regenerate below if unreadable.
+            }
+
+            byte[] created = Guid.NewGuid().ToByteArray();
+            try
+            {
+                Directory.CreateDirectory(docsDir);
+                File.WriteAllBytes(idPath, created);
+                if (!OperatingSystem.IsWindows())
+                {
+                    File.SetUnixFileMode(idPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                }
+            }
+            catch
+            {
+                // Continue with in-memory ID if filesystem write fails.
+            }
+            return created;
         }
     }
 }

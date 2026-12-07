@@ -64,8 +64,10 @@ public static class SteamBridge
                 s_promptCb = Marshal.GetDelegateForFunctionPointer<NativePromptDelegate>(promptFnPtr);
             }
 
-            if (s_steam == null)
+            bool firstInit = (s_steam == null);
+            if (firstInit)
             {
+                IosPlatformCompat.EnsureApplied(Log);
                 s_steam = new SteamManager(
                     s_docsDir,
                     Log,
@@ -82,9 +84,9 @@ public static class SteamBridge
                         totalFiles = prog.TotalFiles,
                     })
                 );
+                Log($"[SteamBridge] Initialized (docsDir={s_docsDir})");
             }
 
-            Log($"[SteamBridge] Initialized (docsDir={s_docsDir})");
             EmitStatusSnapshot();
             EmitInstalledMods();
             return 0;
@@ -286,8 +288,8 @@ public static class SteamBridge
             }
             catch (Exception ex)
             {
-                Log($"[SteamBridge] Operation '{opName}' failed: {ex.Message}");
-                EmitProgress(0.0, $"Error: {ex.Message}", busy: false);
+                Log($"[SteamBridge] Operation '{opName}' failed: {ex}");
+                EmitProgress(0.0, $"Error: {ex.GetType().Name}: {ex.Message}", busy: false);
                 EmitStatusSnapshot(busyOpOverride: null);
             }
             finally
