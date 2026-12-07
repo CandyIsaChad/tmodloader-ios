@@ -101,6 +101,10 @@ internal sealed partial class SteamManager
     private static readonly TimeSpan s_connectTimeout = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan s_logOnTimeout = TimeSpan.FromSeconds(25);
 
+    private static int s_debugLogHooked;
+    private static Action<string>? s_debugLogSink;
+    private static volatile string? s_lastSk2Error;
+
     private readonly string _docsDir;
     private readonly Action<string> _log;
     private readonly Action<SteamAuthStatus> _onAuthChanged;
@@ -141,6 +145,23 @@ internal sealed partial class SteamManager
         _log = log;
         _onAuthChanged = onAuthChanged;
         _onProgress = onProgress;
+
+        s_debugLogSink = log;
+        if (Interlocked.CompareExchange(ref s_debugLogHooked, 1, 0) == 0)
+        {
+            SteamKit2.DebugLog.Enabled = true;
+            SteamKit2.DebugLog.AddListener((cat, msg) =>
+            {
+                string line = $"[SK2:{cat}] {msg}";
+                if (msg.Contains("Exception", StringComparison.OrdinalIgnoreCase) ||
+                    msg.Contains("failed", StringComparison.OrdinalIgnoreCase) ||
+                    msg.Contains("error", StringComparison.OrdinalIgnoreCase))
+                {
+                    s_lastSk2Error = line;
+                }
+                s_debugLogSink?.Invoke(line);
+            });
+        }
     }
 
     public string SessionPath => Path.Combine(_docsDir, "steam_session.json");
@@ -839,6 +860,7 @@ internal sealed partial class SteamManager
 
         using var http = new HttpClient(new SocketsHttpHandler
         {
+            UseProxy = false,
             AutomaticDecompression = DecompressionMethods.All,
             ConnectTimeout = TimeSpan.FromSeconds(15),
         })
@@ -1605,66 +1627,108 @@ internal sealed partial class SteamManager
             return;
         }
 
-        TaskCompletionSource<bool> connectTcs;
-        lock (_clientLock)
+        s_lastSk2Error = null;
+        ProtocolTypes[] schedules =
         {
-            if (_steamClient != null && _steamClient.IsConnected && _pumpRunning)
+            ProtocolTypes.WebSocket | ProtocolTypes.Tcp,
+            ProtocolTypes.Tcp,
+        };
+
+        Exception? lastError = null;
+        int attemptNum = 0;
+
+        foreach (ProtocolTypes protocols in schedules)
+        {
+            lock (_clientLock)
             {
-                _connected = true;
-                return;
+                if (_steamClient != null && _steamClient.IsConnected && _pumpRunning)
+                {
+                    _connected = true;
+                    return;
+                }
+                CreateClientLocked(protocols);
             }
 
-            StopClientLocked();
-
-            SteamConfiguration cfg = SteamConfiguration.Create(b => b
-                .WithProtocolTypes(ProtocolTypes.WebSocket | ProtocolTypes.Tcp)
-                .WithMachineInfoProvider(new IosMachineInfoProvider(_docsDir))
-                .WithHttpClientFactory(CreateIosHttpClient));
-            _steamClient = new SteamClient(cfg);
-            _callbackManager = new CallbackManager(_steamClient);
-            _steamUser = _steamClient.GetHandler<SteamUser>();
-            _steamApps = _steamClient.GetHandler<SteamApps>();
-            _steamContent = _steamClient.GetHandler<SteamContent>();
-            _steamUnifiedMessages = _steamClient.GetHandler<SteamUnifiedMessages>();
-            _publishedFile = _steamUnifiedMessages?.CreateService<PublishedFile>();
-
-            _callbackManager.Subscribe<SteamClient.ConnectedCallback>(OnConnected);
-            _callbackManager.Subscribe<SteamClient.DisconnectedCallback>(OnDisconnected);
-            _callbackManager.Subscribe<SteamUser.LoggedOnCallback>(OnLoggedOn);
-            _callbackManager.Subscribe<SteamUser.LoggedOffCallback>(OnLoggedOff);
-
-            _pumpRunning = true;
-            _pumpThread = new Thread(CallbackPumpLoop)
+            for (int tryIdx = 0; tryIdx < 2; tryIdx++)
             {
-                IsBackground = true,
-                Name = "SteamCallbackPump",
-            };
-            _pumpThread.Start();
+                ct.ThrowIfCancellationRequested();
+                attemptNum++;
+                _log($"[STEAM] Connect attempt {attemptNum} ({protocols})...");
 
-            connectTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _connectTcs = connectTcs;
-            _steamClient.Connect();
-        }
+                TaskCompletionSource<bool> connectTcs;
+                lock (_clientLock)
+                {
+                    if (_steamClient == null)
+                    {
+                        CreateClientLocked(protocols);
+                    }
+                    connectTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _connectTcs = connectTcs;
+                    _steamClient!.Connect();
+                }
 
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(s_connectTimeout);
-        try
-        {
-            await connectTcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-        {
-            DisconnectClient();
-            throw new TimeoutException("Timed out connecting to Steam CM server.");
-        }
-        catch
-        {
-            if (ct.IsCancellationRequested)
-            {
-                DisconnectClient();
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeoutCts.CancelAfter(s_connectTimeout);
+                try
+                {
+                    await connectTcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+                    return;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    DisconnectClient();
+                    throw;
+                }
+                catch (OperationCanceledException)
+                {
+                    lastError = new TimeoutException($"Timed out connecting to Steam CM ({protocols}).");
+                    _log($"[STEAM] Attempt {attemptNum} timed out.");
+                    try { _steamClient?.Disconnect(); } catch { }
+                }
+                catch (Exception ex)
+                {
+                    lastError = ex;
+                    _log($"[STEAM] Attempt {attemptNum} failed: {ex.Message}");
+                }
             }
-            throw;
         }
+
+        DisconnectClient();
+        string detail = s_lastSk2Error != null ? $" ({s_lastSk2Error})" : string.Empty;
+        throw new InvalidOperationException(
+            $"Unable to connect to Steam after {attemptNum} attempts{detail}",
+            lastError
+        );
+    }
+
+    private void CreateClientLocked(ProtocolTypes protocols)
+    {
+        StopClientLocked();
+
+        SteamConfiguration cfg = SteamConfiguration.Create(b => b
+            .WithProtocolTypes(protocols)
+            .WithMachineInfoProvider(new IosMachineInfoProvider(_docsDir))
+            .WithHttpClientFactory(CreateIosHttpClient));
+        _steamClient = new SteamClient(cfg);
+        _callbackManager = new CallbackManager(_steamClient);
+        _steamUser = _steamClient.GetHandler<SteamUser>();
+        _steamApps = _steamClient.GetHandler<SteamApps>();
+        _steamContent = _steamClient.GetHandler<SteamContent>();
+        _steamUnifiedMessages = _steamClient.GetHandler<SteamUnifiedMessages>();
+        _publishedFile = _steamUnifiedMessages?.CreateService<PublishedFile>();
+
+        _callbackManager.Subscribe<SteamClient.ConnectedCallback>(OnConnected);
+        _callbackManager.Subscribe<SteamClient.DisconnectedCallback>(OnDisconnected);
+        _callbackManager.Subscribe<SteamUser.LoggedOnCallback>(OnLoggedOn);
+        _callbackManager.Subscribe<SteamUser.LoggedOffCallback>(OnLoggedOff);
+
+        _pumpRunning = true;
+        _pumpThread = new Thread(CallbackPumpLoop)
+        {
+            IsBackground = true,
+            Name = "SteamCallbackPump",
+        };
+        _pumpThread.Start();
     }
 
     private async Task<EResult> LogOnWithTokenAsync(string accountName, string accessToken, CancellationToken ct)
@@ -1739,8 +1803,11 @@ internal sealed partial class SteamManager
         _connected = false;
         _loggedOn = false;
 
-        _connectTcs?.TrySetException(new InvalidOperationException("Disconnected from Steam while connecting."));
-        _logOnTcs?.TrySetException(new InvalidOperationException("Disconnected from Steam during logon."));
+        if (!callback.UserInitiated)
+        {
+            _connectTcs?.TrySetException(new InvalidOperationException("Disconnected from Steam while connecting."));
+            _logOnTcs?.TrySetException(new InvalidOperationException("Disconnected from Steam during logon."));
+        }
 
         if (wasLoggedOn && !callback.UserInitiated)
         {
@@ -1946,7 +2013,10 @@ internal sealed partial class SteamManager
     {
         var handler = new SocketsHttpHandler
         {
-            AutomaticDecompression = DecompressionMethods.All,
+            UseProxy = false,
+            AutomaticDecompression = purpose == HttpClientPurpose.CMWebSocket
+                ? DecompressionMethods.None
+                : DecompressionMethods.All,
             ConnectTimeout = TimeSpan.FromSeconds(15),
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
         };

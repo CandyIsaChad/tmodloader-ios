@@ -118,6 +118,7 @@ internal static class TmlReleaseFetcher
 
         using var http = new HttpClient(new SocketsHttpHandler
         {
+            UseProxy = false,
             AutomaticDecompression = DecompressionMethods.All,
             ConnectTimeout = TimeSpan.FromSeconds(15),
         })
