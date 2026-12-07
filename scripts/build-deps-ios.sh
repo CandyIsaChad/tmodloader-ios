@@ -62,7 +62,7 @@ if [ ! -d "$SRC_DIR/sdl2-compat" ]; then
     git clone --depth 1 --branch "$SDL2_COMPAT_TAG" https://github.com/libsdl-org/sdl2-compat.git "$SRC_DIR/sdl2-compat"
 fi
 
-python3 - "$SRC_DIR/sdl2-compat/CMakeLists.txt" "$SRC_DIR/sdl2-compat/src/sdl2_compat_objc.m" << 'PYEOF'
+python3 - "$SRC_DIR/sdl2-compat/CMakeLists.txt" "$SRC_DIR/sdl2-compat/src/sdl2_compat_objc.m" "$SRC_DIR/sdl2-compat/src/sdl2_protos.h" "$SRC_DIR/sdl2-compat/src/sdl3_syms.h" << 'PYEOF'
 import pathlib, sys
 
 cmake_path = pathlib.Path(sys.argv[1])
@@ -122,6 +122,26 @@ SDL2_PRIVATE void error_dialog(const char *errorMsg)
     else:
         objc_txt = objc_txt.replace(end_anchor, "#endif\n#endif\n\n/* vi:", 1)
     objc_path.write_text(objc_txt)
+
+protos_path = pathlib.Path(sys.argv[3])
+protos_txt = protos_path.read_text()
+old_proto = "SDL2_PROTO(int,iPhoneSetAnimationCallback,(SDL_Window *a, int b, void (SDLCALL *c)(void *))"
+new_proto = "SDL2_PROTO(int,iPhoneSetAnimationCallback,(SDL_Window *a, int b, void (SDLCALL *c)(void *), void *d))"
+if new_proto not in protos_txt:
+    if old_proto not in protos_txt:
+        raise RuntimeError("iPhoneSetAnimationCallback anchor not found in sdl2_protos.h")
+    protos_txt = protos_txt.replace(old_proto, new_proto, 1)
+    protos_path.write_text(protos_txt)
+
+syms_path = pathlib.Path(sys.argv[4])
+syms_txt = syms_path.read_text()
+old_sym = "SDL3_SYM(void,iPhoneSetEventPump,SetiOSEventPump,(bool a),(a),)"
+new_sym = "SDL3_SYM(void,SetiOSEventPump,(bool a),(a),)"
+if new_sym not in syms_txt:
+    if old_sym not in syms_txt:
+        raise RuntimeError("SetiOSEventPump anchor not found in sdl3_syms.h")
+    syms_txt = syms_txt.replace(old_sym, new_sym, 1)
+    syms_path.write_text(syms_txt)
 PYEOF
 
 cmake -S "$SRC_DIR/sdl2-compat" -B "$BUILD_DIR/sdl2-compat" -G Ninja \
