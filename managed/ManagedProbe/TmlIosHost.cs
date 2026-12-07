@@ -147,6 +147,7 @@ public static class TmlIosHost
             Environment.SetEnvironmentVariable("SDL_GPU_DRIVER", "metal");
             Environment.SetEnvironmentVariable("FNA_GRAPHICS_ENABLE_HIGHDPI", "1");
             Environment.SetEnvironmentVariable("SDL_VIDEO_DRIVER", "uikit");
+            Environment.SetEnvironmentVariable("SDL_VIDEODRIVER", "uikit");
             Environment.SetEnvironmentVariable("SDL_IOS_HIDE_HOME_INDICATOR", "1");
             Environment.SetEnvironmentVariable("FNA_WORKAROUND_WINDOW_RESIZABLE", "1");
 
@@ -187,20 +188,70 @@ public static class TmlIosHost
     private static void IndexManagedAssemblies()
     {
         s_managedAssemblyMap.Clear();
+        var bestByName = new Dictionary<string, (string Path, int Priority, string RelPath)>(StringComparer.OrdinalIgnoreCase);
 
-        void TryAdd(string path)
+        void Consider(string path, int defaultPriority)
         {
+            string fileName = Path.GetFileName(path);
+            if (fileName.EndsWith(".resources.dll", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            string rel = Path.GetRelativePath(s_tmlDir, path).Replace('\\', '/');
+            string lowerRel = "/" + rel.ToLowerInvariant();
+
+            if (lowerRel.Contains("/native/", StringComparison.Ordinal) ||
+                lowerRel.Contains("/ref/", StringComparison.Ordinal) ||
+                lowerRel.Contains("/buildhost-netcore/", StringComparison.Ordinal) ||
+                lowerRel.Contains("/buildhost-net472/", StringComparison.Ordinal) ||
+                lowerRel.Contains("/runtimes/win/", StringComparison.Ordinal) ||
+                lowerRel.Contains("/runtimes/win-", StringComparison.Ordinal) ||
+                lowerRel.Contains("/runtimes/linux/", StringComparison.Ordinal) ||
+                lowerRel.Contains("/runtimes/linux-", StringComparison.Ordinal) ||
+                lowerRel.Contains("/runtimes/browser/", StringComparison.Ordinal) ||
+                lowerRel.Contains("/runtimes/browser-", StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            int runtimesIdx = lowerRel.IndexOf("/runtimes/", StringComparison.Ordinal);
+            if (runtimesIdx >= 0 && !lowerRel.Contains("/lib/", StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            int priority = defaultPriority;
+            if (lowerRel.Contains("/runtimes/ios/lib/", StringComparison.Ordinal) ||
+                lowerRel.Contains("/runtimes/ios-arm64/lib/", StringComparison.Ordinal))
+            {
+                priority = 100;
+            }
+            else if (lowerRel.Contains("/runtimes/osx/lib/", StringComparison.Ordinal) ||
+                     lowerRel.Contains("/runtimes/osx-arm64/lib/", StringComparison.Ordinal))
+            {
+                priority = 90;
+            }
+            else if (lowerRel.Contains("/runtimes/unix/lib/", StringComparison.Ordinal))
+            {
+                priority = 80;
+            }
+
             string name = Path.GetFileNameWithoutExtension(path);
             if (string.IsNullOrEmpty(name) || s_pinnedMonoModAssemblies.Contains(name))
             {
                 return;
             }
-            s_managedAssemblyMap.TryAdd(name, path);
+
+            if (!bestByName.TryGetValue(name, out var existing) || priority > existing.Priority)
+            {
+                bestByName[name] = (path, priority, rel);
+            }
         }
 
         foreach (string dll in Directory.EnumerateFiles(s_tmlDir, "*.dll", SearchOption.TopDirectoryOnly).OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
         {
-            TryAdd(dll);
+            Consider(dll, 50);
         }
 
         string libsDir = Path.Combine(s_tmlDir, "Libraries");
@@ -208,22 +259,20 @@ public static class TmlIosHost
         {
             foreach (string dll in Directory.EnumerateFiles(libsDir, "*.dll", SearchOption.AllDirectories).OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
             {
-                string rel = Path.GetRelativePath(s_tmlDir, dll).Replace('\\', '/');
-                if (rel.Contains("/Native/", StringComparison.OrdinalIgnoreCase) ||
-                    rel.Contains("/ref/", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-                if (rel.Contains("/runtimes/", StringComparison.OrdinalIgnoreCase) &&
-                    !rel.Contains("/lib/", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-                TryAdd(dll);
+                Consider(dll, 40);
             }
         }
 
+        foreach (var kvp in bestByName)
+        {
+            s_managedAssemblyMap[kvp.Key] = kvp.Value.Path;
+        }
+
         Log($"[TmlHost] Indexed {s_managedAssemblyMap.Count} managed assemblies under {s_tmlDir}");
+        if (bestByName.TryGetValue("Steamworks.NET", out var steamworks))
+        {
+            Log($"[TmlHost] Resolved Steamworks.NET -> {steamworks.RelPath} (priority={steamworks.Priority})");
+        }
     }
 
     private static void InstallResolvers()
@@ -379,11 +428,16 @@ public static class TmlIosHost
         {
             if (ivType.TypeInitializer != null)
             {
-                AddILHook(ivType.TypeInitializer, il =>
+                bool ilOk = AddILHook(ivType.TypeInitializer, il =>
                 {
                     var c = new ILCursor(il);
                     c.Emit(OpCodes.Ret);
                 }, "InstallVerifier..cctor");
+
+                if (!ilOk)
+                {
+                    AddHook(ivType.TypeInitializer, new Action<Action>(orig => { }), "InstallVerifier..cctor (Hook fallback)");
+                }
             }
 
             MethodInfo? startupMethod = ivType.GetMethod("Startup", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static, Type.EmptyTypes);
@@ -445,7 +499,7 @@ public static class TmlIosHost
             AddHook(shutdown, new Action<Action>(orig => { }), "TerrariaSteamClient.Shutdown");
         }
 
-        // 6. Program.AttemptSupportHighDPI: set FNA_GRAPHICS_ENABLE_HIGHDPI=1 directly without premature SDL_VideoInit.
+        // 6. Program.AttemptSupportHighDPI & Program.ForceJITOnAssembly.
         Type? progType = tml.GetType("Terraria.Program", throwOnError: false);
         if (progType != null)
         {
@@ -458,6 +512,22 @@ public static class TmlIosHost
                     Log("[TmlHost] HighDPI enabled (FNA_GRAPHICS_ENABLE_HIGHDPI=1).");
                 }
             }), "Program.AttemptSupportHighDPI");
+
+            FieldInfo? thingsToLoadField = progType.GetField("ThingsToLoad", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            FieldInfo? thingsLoadedField = progType.GetField("ThingsLoaded", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            MethodInfo? forceJit = progType.GetMethod("ForceJITOnAssembly", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static, null, new[] { typeof(IEnumerable<Type>) }, null);
+            AddHook(forceJit, new Action<Action<IEnumerable<Type>>, IEnumerable<Type>>((orig, types) =>
+            {
+                if (thingsToLoadField != null && thingsLoadedField != null)
+                {
+                    object? targetCount = thingsToLoadField.GetValue(null);
+                    if (targetCount != null)
+                    {
+                        thingsLoadedField.SetValue(null, targetCount);
+                    }
+                }
+                Log("[TmlHost] Skipped eager ForceJITOnAssembly (using on-demand RyuJIT for iOS TXM pool).");
+            }), "Program.ForceJITOnAssembly");
         }
 
         // 7. Utils.OpenToURL: avoid xdg-open Process.Start crash on iOS.
@@ -504,20 +574,22 @@ public static class TmlIosHost
         }
     }
 
-    private static void AddILHook(MethodBase? target, ILContext.Manipulator manipulator, string label)
+    private static bool AddILHook(MethodBase? target, ILContext.Manipulator manipulator, string label)
     {
         if (target == null)
         {
             Log($"[TmlHost] Warning: Could not locate {label} for ILHook.");
-            return;
+            return false;
         }
         try
         {
             s_ilHooks.Add(new ILHook(target, manipulator));
+            return true;
         }
         catch (Exception ex)
         {
             Log($"[TmlHost] Warning: ILHook failed for {label}: {ex.Message}");
+            return false;
         }
     }
 

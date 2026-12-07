@@ -59,12 +59,35 @@ public static class IosPlatformCompat
 
     public static object CreateFakeProcessInfo(int pid)
     {
-        if (s_processInfoCtor == null)
+        if (s_processInfoType == null)
         {
-            throw new InvalidOperationException("System.Diagnostics.ProcessInfo default constructor not found.");
+            throw new InvalidOperationException("System.Diagnostics.ProcessInfo type not found.");
         }
 
-        object info = s_processInfoCtor.Invoke(null);
+        object info = s_processInfoCtor != null
+            ? s_processInfoCtor.Invoke(null)
+            : RuntimeHelpers.GetUninitializedObject(s_processInfoType);
+
+        if (s_processInfoCtor == null)
+        {
+            FieldInfo? threadListField = s_processInfoType.GetField("_threadInfoList", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            if (threadListField != null && threadListField.GetValue(info) == null)
+            {
+                try
+                {
+                    object? threadList = Activator.CreateInstance(threadListField.FieldType);
+                    if (threadList != null)
+                    {
+                        threadListField.SetValue(info, threadList);
+                    }
+                }
+                catch
+                {
+                    // Best-effort initialization for uninitialized ProcessInfo fallback.
+                }
+            }
+        }
+
         long mem = GetEstimatedMemoryBytes();
 
         SetProcessInfoProp(info, "ProcessId", pid);
@@ -132,9 +155,9 @@ public static class IosPlatformCompat
             new[] { typeof(int) },
             modifiers: null);
 
-        if (pmType == null || s_processInfoType == null || s_processInfoCtor == null || createFakeInfo == null)
+        if (pmType == null || s_processInfoType == null || createFakeInfo == null)
         {
-            log("[Compat] Warning: Could not locate System.Diagnostics.ProcessManager/ProcessInfo metadata.");
+            log($"[Compat] Warning: Could not locate System.Diagnostics.ProcessManager/ProcessInfo metadata (pm={pmType != null} pi={s_processInfoType != null} ctor={s_processInfoCtor != null} helper={createFakeInfo != null}).");
             return;
         }
 
