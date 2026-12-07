@@ -725,7 +725,7 @@ public static class TmlIosHost
                         c.Emit(OpCodes.Ldarg_1);
                         c.Emit(OpCodes.Ldarg_2);
                         c.Emit(OpCodes.Ldarg_3);
-                        c.Emit(OpCodes.Ldarg_S, il.Body.Parameters[5]);
+                        c.Emit(OpCodes.Ldarg_S, il.Method.Parameters[5]);
                         c.Emit(OpCodes.Call, applyTouchpad);
                         c.Index++;
                     }
