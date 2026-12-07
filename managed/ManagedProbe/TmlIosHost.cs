@@ -3,6 +3,7 @@ using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
 using System.Collections.Concurrent;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Loader;
 
@@ -528,6 +529,24 @@ public static class TmlIosHost
                 }
                 Log("[TmlHost] Skipped eager ForceJITOnAssembly (using on-demand RyuJIT for iOS TXM pool).");
             }), "Program.ForceJITOnAssembly");
+
+            MethodInfo? forceStaticAsm = progType.GetMethod("ForceStaticInitializers", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static, null, new[] { typeof(Assembly) }, null);
+            AddHook(forceStaticAsm, new Action<Action<Assembly>, Assembly>((orig, asm) =>
+            {
+                if (asm != null)
+                {
+                    RunStaticInitializersSafe(asm.GetTypes());
+                }
+            }), "Program.ForceStaticInitializers(Assembly)");
+
+            MethodInfo? forceStaticTypes = progType.GetMethod("ForceStaticInitializers", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static, null, new[] { typeof(Type[]) }, null);
+            AddHook(forceStaticTypes, new Action<Action<Type[]>, Type[]>((orig, types) =>
+            {
+                if (types != null)
+                {
+                    RunStaticInitializersSafe(types);
+                }
+            }), "Program.ForceStaticInitializers(Type[])");
         }
 
         // 7. Utils.OpenToURL: avoid xdg-open Process.Start crash on iOS.
@@ -539,6 +558,41 @@ public static class TmlIosHost
             {
                 Log($"[TmlHost] OpenToURL suppressed on iOS: {url}");
             }), "Utils.OpenToURL");
+        }
+
+        // 8. MonoLaunch.NativePlatformDir: return "OSX" instead of throwing "Unknown OS." on iOS.
+        Type? monoLaunchType = tml.GetType("Terraria.MonoLaunch", throwOnError: false);
+        MethodInfo? nativePlatformDirGetter = monoLaunchType
+            ?.GetProperty("NativePlatformDir", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
+            ?.GetGetMethod(nonPublic: true);
+        AddHook(nativePlatformDirGetter, new Func<Func<string>, string>(orig => "OSX"), "MonoLaunch.get_NativePlatformDir");
+    }
+
+    private static void RunStaticInitializersSafe(Type[] types)
+    {
+        int skipped = 0;
+        foreach (Type type in types)
+        {
+            if (type.IsGenericType)
+            {
+                continue;
+            }
+            try
+            {
+                RuntimeHelpers.RunClassConstructor(type.TypeHandle);
+            }
+            catch (Exception ex)
+            {
+                skipped++;
+                Exception inner = ex is TypeInitializationException tie && tie.InnerException != null
+                    ? tie.InnerException
+                    : ex;
+                Log($"[TmlHost] ForceStaticInitializers skipped {type.FullName}: {inner.GetType().Name}: {inner.Message}");
+            }
+        }
+        if (skipped > 0)
+        {
+            Log($"[TmlHost] ForceStaticInitializers completed ({skipped} desktop-only type(s) skipped).");
         }
     }
 
