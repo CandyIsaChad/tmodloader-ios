@@ -7,6 +7,7 @@ Ultra-low-latency native Linux UDP keyboard and mouse sender for `tModLoader iOS
 ```bash
 cd tools/tml-kbm-bridge
 cargo build --release
+ln -sf "$(pwd)/target/release/tml-kbm-bridge" ~/.local/bin/tml-kbm-bridge
 ```
 
 ## Run
@@ -14,13 +15,13 @@ cargo build --release
 Auto-discover your iPad on WiFi:
 
 ```bash
-./target/release/tml-kbm-bridge
+tml-kbm-bridge
 ```
 
 Or connect directly to the IP shown on the iPad probe HUD (`[KBM] UDP <ip>:27410`):
 
 ```bash
-./target/release/tml-kbm-bridge --host 192.168.1.42
+tml-kbm-bridge --host 192.168.1.42
 ```
 
 ### Options
@@ -28,7 +29,7 @@ Or connect directly to the IP shown on the iPad probe HUD (`[KBM] UDP <ip>:27410
 - `--host <ip>` — iPad IPv4 address (skips broadcast discovery)
 - `--port <port>` — UDP port (default: `27410`)
 - `--sens <float>` — Mouse sensitivity multiplier (default: `1.0`)
-- `--rate <hz>` — Max mouse frame rate in Hz (`60..1000`, default: `250`)
+- `--rate <hz>` — Max mouse frame rate in Hz (`60..1000`, default: `1000`)
 - `--list` — Discover iPads on LAN and exit
 
 ## Controls

@@ -34,7 +34,7 @@ fn parse_args() -> Result<Config, String> {
         host: None,
         port: DEFAULT_PORT,
         sens: 1.0,
-        rate_hz: 250,
+        rate_hz: 1000,
         list_only: false,
     };
     let mut args = std::env::args().skip(1);
@@ -64,7 +64,7 @@ fn parse_args() -> Result<Config, String> {
             }
             "--list" | "-l" => cfg.list_only = true,
             "--help" => {
-                println!("Usage: tml-kbm-bridge [--host <ip>] [--port 27410] [--sens 1.0] [--rate 250] [--list]");
+                println!("Usage: tml-kbm-bridge [--host <ip>] [--port 27410] [--sens 1.0] [--rate 1000] [--list]");
                 std::process::exit(0);
             }
             other => return Err(format!("unknown argument: {other}")),
