@@ -32,12 +32,16 @@ fi
 git -C "$SRC_DIR/SDL" checkout -- \
     src/video/uikit/SDL_uikitviewcontroller.h \
     src/video/uikit/SDL_uikitviewcontroller.m \
-    src/video/uikit/SDL_uikitwindow.m 2>/dev/null || true
+    src/video/uikit/SDL_uikitwindow.m \
+    src/video/uikit/SDL_uikitevents.m \
+    src/video/uikit/SDL_uikitview.m 2>/dev/null || true
 
 python3 - \
     "$SRC_DIR/SDL/src/video/uikit/SDL_uikitviewcontroller.h" \
     "$SRC_DIR/SDL/src/video/uikit/SDL_uikitviewcontroller.m" \
-    "$SRC_DIR/SDL/src/video/uikit/SDL_uikitwindow.m" << 'PYEOF'
+    "$SRC_DIR/SDL/src/video/uikit/SDL_uikitwindow.m" \
+    "$SRC_DIR/SDL/src/video/uikit/SDL_uikitevents.m" \
+    "$SRC_DIR/SDL/src/video/uikit/SDL_uikitview.m" << 'PYEOF'
 import pathlib, sys
 
 def replace_exact(txt: str, old: str, new: str, label: str) -> str:
@@ -193,6 +197,214 @@ if "detachFromSDLWindow" not in win_m:
         "SDL_uikitwindow.m UIKit_DestroyWindow",
     )
     win_m_path.write_text(win_m)
+
+ev_m_path = pathlib.Path(sys.argv[4])
+ev_m = ev_m_path.read_text()
+if "SDL_TML_SetPumpCallback" not in ev_m:
+    ev_m = replace_exact(
+        ev_m,
+        '#include "../../events/SDL_events_c.h"\n',
+        '#include "../../events/SDL_events_c.h"\n#include "../../events/SDL_mouse_c.h"\n#include "../../events/SDL_keyboard_c.h"\n',
+        "SDL_uikitevents.m event headers",
+    )
+    ev_m = replace_exact(
+        ev_m,
+        "static BOOL UIKit_EventPumpEnabled = YES;\n",
+        "static BOOL UIKit_EventPumpEnabled = YES;\n\ntypedef void (*SDL_TML_PumpCallback)(void);\nstatic SDL_TML_PumpCallback g_tml_pump_cb = NULL;\n",
+        "SDL_uikitevents.m g_tml_pump_cb",
+    )
+    ev_m = replace_exact(
+        ev_m,
+        "    // See the comment in the function definition.\n#if defined(SDL_VIDEO_OPENGL_ES) || defined(SDL_VIDEO_OPENGL_ES2)\n    UIKit_GL_RestoreCurrentContext();\n#endif\n}\n",
+        """    // See the comment in the function definition.
+#if defined(SDL_VIDEO_OPENGL_ES) || defined(SDL_VIDEO_OPENGL_ES2)
+    UIKit_GL_RestoreCurrentContext();
+#endif
+
+    if (g_tml_pump_cb) {
+        g_tml_pump_cb();
+    }
+}
+""",
+        "SDL_uikitevents.m UIKit_PumpEvents",
+    )
+    ev_m = replace_exact(
+        ev_m,
+        "            BOOL indirect_input_available = [[[[NSBundle mainBundle] infoDictionary] objectForKey:@\"UIApplicationSupportsIndirectInputEvents\"] boolValue];\n            if (indirect_input_available) {",
+        "            BOOL indirect_input_available = [[[[NSBundle mainBundle] infoDictionary] objectForKey:@\"UIApplicationSupportsIndirectInputEvents\"] boolValue];\n            if (indirect_input_available || YES) {",
+        "SDL_uikitevents.m SDL_InitGCMouse",
+    )
+    tml_exports = """
+static SDL_Window *SDL_TML_GetActiveWindow(void)
+{
+    SDL_Window *win = SDL_GetKeyboardFocus();
+    if (!win) {
+        win = SDL_GetMouseFocus();
+    }
+    if (!win) {
+        SDL_VideoDevice *_this = SDL_GetVideoDevice();
+        if (_this) {
+            win = _this->windows;
+        }
+    }
+    return win;
+}
+
+__attribute__((visibility("default")))
+void SDL_TML_SetPumpCallback(SDL_TML_PumpCallback cb)
+{
+    g_tml_pump_cb = cb;
+}
+
+__attribute__((visibility("default")))
+void SDL_TML_GetWindowMetrics(int *out_win_w, int *out_win_h, int *out_px_w, int *out_px_h)
+{
+    SDL_Window *win = SDL_TML_GetActiveWindow();
+    int ww = 0, wh = 0, pw = 0, ph = 0;
+    if (win) {
+        SDL_GetWindowSize(win, &ww, &wh);
+        SDL_GetWindowSizeInPixels(win, &pw, &ph);
+    }
+    if (out_win_w) *out_win_w = ww;
+    if (out_win_h) *out_win_h = wh;
+    if (out_px_w) *out_px_w = pw;
+    if (out_px_h) *out_px_h = ph;
+}
+
+__attribute__((visibility("default")))
+void SDL_TML_RemoteMouseDelta(float dx, float dy)
+{
+    SDL_Window *win = SDL_TML_GetActiveWindow();
+    if (!win) {
+        return;
+    }
+    SDL_Mouse *mouse = SDL_GetMouse();
+    Uint64 ts = SDL_GetTicksNS();
+    if (SDL_GetMouseFocus() != win) {
+        SDL_SetMouseFocus(win);
+    }
+    if (mouse && !mouse->has_position && win->w > 0 && win->h > 0) {
+        SDL_SendMouseWarp(ts, win, SDL_GLOBAL_MOUSE_ID, (float)win->w * 0.5f, (float)win->h * 0.5f);
+    }
+    SDL_SendMouseMotion(ts, win, SDL_GLOBAL_MOUSE_ID, true, dx, dy);
+}
+
+__attribute__((visibility("default")))
+void SDL_TML_RemoteMouseButton(Uint8 button, bool down)
+{
+    SDL_Window *win = SDL_TML_GetActiveWindow();
+    if (!win || button < 1 || button > 5) {
+        return;
+    }
+    if (SDL_GetMouseFocus() != win) {
+        SDL_SetMouseFocus(win);
+    }
+    SDL_SendMouseButton(SDL_GetTicksNS(), win, SDL_GLOBAL_MOUSE_ID, button, down);
+}
+
+__attribute__((visibility("default")))
+void SDL_TML_RemoteMouseWheel(float x, float y)
+{
+    SDL_Window *win = SDL_TML_GetActiveWindow();
+    if (!win || (x == 0.0f && y == 0.0f)) {
+        return;
+    }
+    if (SDL_GetMouseFocus() != win) {
+        SDL_SetMouseFocus(win);
+    }
+    SDL_SendMouseWheel(SDL_GetTicksNS(), win, SDL_GLOBAL_MOUSE_ID, x, y, SDL_MOUSEWHEEL_NORMAL);
+}
+
+__attribute__((visibility("default")))
+void SDL_TML_RemoteKey(int scancode, bool down)
+{
+    SDL_Window *win = SDL_TML_GetActiveWindow();
+    if (!win || scancode <= 0 || scancode >= SDL_SCANCODE_COUNT) {
+        return;
+    }
+    if (SDL_GetKeyboardFocus() != win) {
+        SDL_SetKeyboardFocus(win);
+    }
+    SDL_SendKeyboardKey(SDL_GetTicksNS(), SDL_GLOBAL_KEYBOARD_ID, 0, (SDL_Scancode)scancode, down);
+}
+
+__attribute__((visibility("default")))
+void SDL_TML_RemoteText(const char *utf8)
+{
+    SDL_Window *win = SDL_TML_GetActiveWindow();
+    if (!win || !utf8 || !*utf8) {
+        return;
+    }
+    if (SDL_GetKeyboardFocus() != win) {
+        SDL_SetKeyboardFocus(win);
+    }
+    SDL_SendKeyboardText(utf8);
+}
+
+#endif // SDL_VIDEO_DRIVER_UIKIT"""
+    ev_m = replace_exact(ev_m, "#endif // SDL_VIDEO_DRIVER_UIKIT", tml_exports, "SDL_uikitevents.m exports")
+    ev_m_path.write_text(ev_m)
+
+view_m_path = pathlib.Path(sys.argv[5])
+view_m = view_m_path.read_text()
+if "indirectScrollGesture:" not in view_m:
+    old_indirect = """            UIHoverGestureRecognizer *indirectPointerRecognizer = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(indirectPointerHovering:)];
+            indirectPointerRecognizer.allowedTouchTypes = @[@(UITouchTypeIndirectPointer)];
+            [self addGestureRecognizer:indirectPointerRecognizer];
+        }"""
+    new_indirect = """            UIHoverGestureRecognizer *indirectPointerRecognizer = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(indirectPointerHovering:)];
+            indirectPointerRecognizer.allowedTouchTypes = @[@(UITouchTypeIndirectPointer)];
+            [self addGestureRecognizer:indirectPointerRecognizer];
+
+            UIPanGestureRecognizer *indirectScrollRecognizer = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(indirectScrollGesture:)];
+            indirectScrollRecognizer.allowedScrollTypesMask = UIScrollTypeMaskAll;
+            indirectScrollRecognizer.allowedTouchTypes = @[];
+            indirectScrollRecognizer.maximumNumberOfTouches = 0;
+            [self addGestureRecognizer:indirectScrollRecognizer];
+        }"""
+    view_m = replace_exact(view_m, old_indirect, new_indirect, "SDL_uikitview.m indirectScrollRecognizer")
+
+    old_hover = """- (void)indirectPointerHovering:(UIHoverGestureRecognizer *)recognizer API_AVAILABLE(ios(13.4))
+{
+    switch (recognizer.state) {
+        case UIGestureRecognizerStateBegan:
+        case UIGestureRecognizerStateChanged:
+        {
+            CGPoint point = [recognizer locationInView:self];
+            SDL_SendMouseMotion(0, sdlwindow, SDL_GLOBAL_MOUSE_ID, false, point.x, point.y);
+            break;
+        }
+
+        default:
+            break;
+    }
+}"""
+    new_hover = old_hover + """
+
+- (void)indirectScrollGesture:(UIPanGestureRecognizer *)recognizer API_AVAILABLE(ios(13.4))
+{
+    if (!sdlwindow || SDL_HasMouse()) {
+        [recognizer setTranslation:CGPointZero inView:self];
+        return;
+    }
+
+    if (recognizer.state == UIGestureRecognizerStateBegan ||
+        recognizer.state == UIGestureRecognizerStateChanged) {
+        CGPoint delta = [recognizer translationInView:self];
+        [recognizer setTranslation:CGPointZero inView:self];
+
+        float sx = -(float)delta.x / 18.0f;
+        float sy = (float)delta.y / 18.0f;
+        if (fabs(delta.y) >= 4.0 && fabsf(sy) < 1.0f) {
+            sy = (delta.y > 0.0) ? 1.0f : -1.0f;
+        }
+        if (sx != 0.0f || sy != 0.0f) {
+            SDL_SendMouseWheel(SDL_GetTicksNS(), sdlwindow, SDL_GLOBAL_MOUSE_ID, sx, sy, SDL_MOUSEWHEEL_NORMAL);
+        }
+    }
+}"""
+    view_m = replace_exact(view_m, old_hover, new_hover, "SDL_uikitview.m indirectScrollGesture")
+    view_m_path.write_text(view_m)
 PYEOF
 
 cmake -S "$SRC_DIR/SDL" -B "$BUILD_DIR/SDL" -G Ninja \
@@ -222,6 +434,7 @@ cp "$REAL_SDL3" "$INSTALL_DIR/lib/libSDL3.dylib.tmp"
 rm -f "$INSTALL_DIR/lib"/libSDL3*.dylib
 mv "$INSTALL_DIR/lib/libSDL3.dylib.tmp" "$INSTALL_DIR/lib/libSDL3.dylib"
 install_name_tool -id "@rpath/libSDL3.dylib" "$INSTALL_DIR/lib/libSDL3.dylib"
+nm -gU "$INSTALL_DIR/lib/libSDL3.dylib" | grep -q SDL_TML_SetPumpCallback
 
 echo "==> 2/4 Building sdl2-compat ($SDL2_COMPAT_TAG) shared dylib for ios-arm64..."
 if [ ! -d "$SRC_DIR/sdl2-compat" ]; then

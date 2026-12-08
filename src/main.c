@@ -7,6 +7,7 @@
 #include "hud_overlay.h"
 #include "jit_probe.h"
 #include "steam_ui.h"
+#include "wifi_kbm_bridge.h"
 
 #include <math.h>
 #include <stdatomic.h>
@@ -138,6 +139,13 @@ static void log_environment_report(void) {
     } else {
         hud_log("[PAD] No gamepad connected yet. Connect DualSense via Bluetooth/USB-C.");
     }
+
+    {
+        char kbm_status[256];
+        wifi_kbm_bridge_get_status(kbm_status, sizeof(kbm_status));
+        snprintf(line, sizeof(line), "[KBM] %s", kbm_status);
+        hud_log(line);
+    }
 }
 
 static void on_refresh_clicked(void) {
@@ -225,6 +233,10 @@ int main(int argc, char *argv[]) {
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_EVENTS)) {
         fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;
+    }
+
+    if (!wifi_kbm_bridge_start(WIFI_KBM_DEFAULT_PORT)) {
+        fprintf(stderr, "Warning: WiFi KBM UDP bridge failed to bind port %u.\n", (unsigned)WIFI_KBM_DEFAULT_PORT);
     }
 
     uint32_t fna_flags = FNA3D_PrepareWindowAttributes();
@@ -451,10 +463,12 @@ int main(int argc, char *argv[]) {
         char msg[128];
         snprintf(msg, sizeof(msg), "[TML] tModLoader 1.4.5 exited with code %d.", rc);
         crash_trace_step(msg);
+        wifi_kbm_bridge_stop();
         SDL_Quit();
         return rc;
     }
 
+    wifi_kbm_bridge_stop();
     SDL_Quit();
     return 0;
 }

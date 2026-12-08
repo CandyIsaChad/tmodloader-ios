@@ -11,3 +11,4 @@ Content/
 *.tmod
 *.vdf
 *.key
+tools/tml-kbm-bridge/target/
