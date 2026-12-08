@@ -25,6 +25,7 @@ struct SenderShared {
     target: SocketAddr,
     session_id: u32,
     tick_interval_us: u64,
+    seq: AtomicU32,
     dx_fp16: AtomicI32,
     dy_fp16: AtomicI32,
     dirty: AtomicBool,
@@ -87,7 +88,6 @@ impl StateQueue {
 pub struct InputSender {
     shared: Arc<SenderShared>,
     socket: UdpSocket,
-    seq: AtomicU32,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -103,6 +103,7 @@ impl InputSender {
             target,
             session_id,
             tick_interval_us: 1_000_000 / rate,
+            seq: AtomicU32::new(1),
             dx_fp16: AtomicI32::new(0),
             dy_fp16: AtomicI32::new(0),
             dirty: AtomicBool::new(false),
@@ -119,21 +120,15 @@ impl InputSender {
             state: Mutex::new(StateQueue::new()),
         });
 
-        let seq = Arc::new(AtomicU32::new(1));
         let worker_shared = Arc::clone(&shared);
-        let worker_seq = Arc::clone(&seq);
 
         let handle = thread::Builder::new()
             .name("tml-kbm-tx".to_string())
-            .spawn(move || tx_loop(worker_shared, tx_sock, worker_seq))?;
+            .spawn(move || tx_loop(worker_shared, tx_sock))?;
 
-        // Extract plain AtomicU32 wrapper via Arc drop? Keep seq inside Arc if needed, wait: simplest is clone/read.
-        let _ = seq;
-        // Let's keep seq inside SenderShared? Actually InputSender can release_all through a dedicated seq or shared seq.
         Ok(Self {
             shared,
             socket,
-            seq: AtomicU32::new(1_000_000),
             handle: Some(handle),
         })
     }
@@ -235,10 +230,11 @@ impl InputSender {
             let mut st = self.shared.state.lock().unwrap();
             st.mouse_buttons = 0;
             st.key_bitmap = [0u8; KEY_BITMAP_BYTES];
+            st.recent_events.clear();
             st.pending_texts.clear();
         }
         for _ in 0..3 {
-            let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+            let seq = self.shared.seq.fetch_add(1, Ordering::Relaxed);
             let pkt = encode_simple_header(MSG_RELEASE_ALL, seq, self.shared.session_id);
             if let Ok(sent) = self.socket.send(&pkt) {
                 self.shared.tx_packets.fetch_add(1, Ordering::Relaxed);
@@ -280,7 +276,7 @@ impl Drop for InputSender {
     }
 }
 
-fn tx_loop(shared: Arc<SenderShared>, socket: UdpSocket, seq_counter: Arc<AtomicU32>) {
+fn tx_loop(shared: Arc<SenderShared>, socket: UdpSocket) {
     let start = Instant::now();
     let tick = Duration::from_micros(shared.tick_interval_us);
     let mut last_send = Instant::now();
@@ -359,7 +355,7 @@ fn tx_loop(shared: Arc<SenderShared>, socket: UdpSocket, seq_counter: Arc<Atomic
                 (st.mouse_buttons, st.key_bitmap)
             };
 
-            let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+            let seq = shared.seq.fetch_add(1, Ordering::Relaxed);
             let n = encode_input_frame(
                 &mut frame_buf,
                 seq,
@@ -376,7 +372,7 @@ fn tx_loop(shared: Arc<SenderShared>, socket: UdpSocket, seq_counter: Arc<Atomic
             }
 
             for (ev_id, txt) in texts_scratch.drain(..) {
-                let tseq = seq_counter.fetch_add(1, Ordering::Relaxed);
+                let tseq = shared.seq.fetch_add(1, Ordering::Relaxed);
                 if let Some(tn) = encode_text_utf8(&mut text_buf, tseq, shared.session_id, ev_id, &txt) {
                     if let Ok(sent) = socket.send(&text_buf[..tn]) {
                         shared.tx_packets.fetch_add(1, Ordering::Relaxed);
@@ -410,27 +406,48 @@ mod tests {
         sender.add_mouse_delta(12.5, -4.0);
 
         let mut buf = [0u8; 256];
-        let mut saw_frame = false;
+        let mut frame1_seq = None;
         for _ in 0..8 {
             if let Ok((n, _)) = server.recv_from(&mut buf) {
                 if n >= INPUT_BASE_LEN && buf[0..2] == MAGIC && buf[2] == VERSION && buf[3] == MSG_INPUT_FRAME {
-                    saw_frame = true;
+                    frame1_seq = Some(u32::from_le_bytes(buf[4..8].try_into().unwrap()));
                     break;
                 }
             }
         }
-        assert!(saw_frame, "expected loopback INPUT_FRAME");
+        let frame1_seq = frame1_seq.expect("expected loopback INPUT_FRAME");
 
         sender.release_all();
-        let mut saw_release = false;
+        let mut release_seq = None;
         for _ in 0..8 {
             if let Ok((n, _)) = server.recv_from(&mut buf) {
                 if n == HEADER_LEN && buf[3] == MSG_RELEASE_ALL {
-                    saw_release = true;
+                    release_seq = Some(u32::from_le_bytes(buf[4..8].try_into().unwrap()));
                     break;
                 }
             }
         }
-        assert!(saw_release, "expected loopback RELEASE_ALL");
+        let release_seq = release_seq.expect("expected loopback RELEASE_ALL");
+        assert!(release_seq > frame1_seq, "expected monotonic seq across release_all");
+
+        // Re-capture and confirm seq continues strictly upward after release_all.
+        while server.recv_from(&mut buf).is_ok() {}
+        sender.set_captured(true);
+        sender.set_key(4, true); // A
+        sender.add_mouse_delta(-5.0, 3.0);
+
+        let mut frame2_seq = None;
+        for _ in 0..8 {
+            if let Ok((n, _)) = server.recv_from(&mut buf) {
+                if n >= INPUT_BASE_LEN && buf[0..2] == MAGIC && buf[2] == VERSION && buf[3] == MSG_INPUT_FRAME {
+                    let s = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+                    if s > release_seq {
+                        frame2_seq = Some(s);
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(frame2_seq.is_some(), "expected monotonic INPUT_FRAME seq after re-capture");
     }
 }
