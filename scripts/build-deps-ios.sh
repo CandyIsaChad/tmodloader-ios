@@ -434,7 +434,7 @@ cp "$REAL_SDL3" "$INSTALL_DIR/lib/libSDL3.dylib.tmp"
 rm -f "$INSTALL_DIR/lib"/libSDL3*.dylib
 mv "$INSTALL_DIR/lib/libSDL3.dylib.tmp" "$INSTALL_DIR/lib/libSDL3.dylib"
 install_name_tool -id "@rpath/libSDL3.dylib" "$INSTALL_DIR/lib/libSDL3.dylib"
-nm -gU "$INSTALL_DIR/lib/libSDL3.dylib" | grep -q SDL_TML_SetPumpCallback
+nm -gU "$INSTALL_DIR/lib/libSDL3.dylib" | grep "SDL_TML_SetPumpCallback"
 
 echo "==> 2/4 Building sdl2-compat ($SDL2_COMPAT_TAG) shared dylib for ios-arm64..."
 if [ ! -d "$SRC_DIR/sdl2-compat" ]; then
