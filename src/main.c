@@ -457,9 +457,14 @@ int main(int argc, char *argv[]) {
         SDL_SetHint("FNA3D_FORCE_DRIVER", "Metal");
         SDL_SetHint(SDL_HINT_GPU_DRIVER, "metal");
         SDL_SetHint("SDL_IOS_HIDE_HOME_INDICATOR", "1");
+        SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "0");
+        SDL_DisableScreenSaver();
+        hud_set_idle_timer_disabled(true);
 
         crash_trace_step("[TML] Handing UIKit main thread to tModLoader 1.4.5...");
+        crash_trace_enter_gameplay_mode();
         int rc = coreclr_host_run_tml_on_main_thread();
+        hud_set_idle_timer_disabled(false);
         char msg[128];
         snprintf(msg, sizeof(msg), "[TML] tModLoader 1.4.5 exited with code %d.", rc);
         crash_trace_step(msg);

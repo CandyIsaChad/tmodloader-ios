@@ -10,6 +10,7 @@ extern "C" {
 void crash_trace_init(const char *docs_dir);
 void crash_trace_reset(void);
 void crash_trace_capture_stdio(void);
+void crash_trace_enter_gameplay_mode(void);
 void crash_trace_step(const char *msg);
 void crash_trace_set_txm_range(void *rx, void *rw, size_t size);
 void crash_trace_install_handlers(void);

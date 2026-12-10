@@ -359,6 +359,17 @@ void hud_detach(void) {
     }
 }
 
+void hud_set_idle_timer_disabled(bool disabled) {
+    dispatch_block_t update = ^{
+        [UIApplication sharedApplication].idleTimerDisabled = disabled ? YES : NO;
+    };
+    if ([NSThread isMainThread]) {
+        update();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), update);
+    }
+}
+
 void hud_log(const char *line) {
     if (!line) {
         return;

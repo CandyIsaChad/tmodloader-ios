@@ -320,6 +320,22 @@ public static class SteamBridge
         });
     }
 
+    public static void ShutdownForGameplay()
+    {
+        CancelActiveOperation();
+        lock (s_initLock)
+        {
+            if (s_steam != null)
+            {
+                Log("[SteamBridge] Disconnecting background Steam session for gameplay...");
+                s_steam.DisconnectForGameplay();
+                s_steam = null;
+            }
+            s_eventCb = null;
+            s_promptCb = null;
+        }
+    }
+
     private static void CancelActiveOperation()
     {
         CancellationTokenSource? toCancel = null;

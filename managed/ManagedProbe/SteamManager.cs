@@ -2112,6 +2112,13 @@ internal sealed partial class SteamManager
         _log($"[STEAM] Logged off: {callback.Result}");
     }
 
+    public void DisconnectForGameplay()
+    {
+        DisconnectClient();
+        s_debugLogSink = null;
+        SteamKit2.DebugLog.Enabled = false;
+    }
+
     private void DisconnectClient()
     {
         lock (_clientLock)

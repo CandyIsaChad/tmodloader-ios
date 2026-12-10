@@ -150,6 +150,7 @@ static struct {
     uint8_t target_mouse_buttons;
     uint8_t target_key_bitmap[TMLKBM_KEY_BITMAP_BYTES];
     bool has_target_bitmap;
+    bool bitmap_dirty;
 
     queued_kbm_event_t queue[TMLKBM_QUEUE_CAP];
     uint32_t queue_head;
@@ -159,6 +160,8 @@ static struct {
     /* Main-thread only held state */
     uint8_t held_buttons;
     uint8_t held_keys[TMLKBM_KEY_COUNT];
+    uint8_t held_key_bitmap[TMLKBM_KEY_BITMAP_BYTES];
+    uint64_t last_metrics_ns;
 } g_bridge = {
     .sock_fd = -1,
     .lock = PTHREAD_MUTEX_INITIALIZER,
@@ -188,6 +191,7 @@ static void reset_session_state_locked(uint32_t session_id, const char *peer_ip)
     g_bridge.target_mouse_buttons = 0;
     memset(g_bridge.target_key_bitmap, 0, sizeof(g_bridge.target_key_bitmap));
     g_bridge.has_target_bitmap = false;
+    g_bridge.bitmap_dirty = false;
     g_bridge.queue_head = 0;
     g_bridge.queue_tail = 0;
     g_bridge.queue_count = 0;
@@ -210,6 +214,7 @@ static void release_all_held_main_thread(void) {
             g_bridge.held_keys[sc] = 0;
         }
     }
+    memset(g_bridge.held_key_bitmap, 0, sizeof(g_bridge.held_key_bitmap));
 }
 
 static void apply_button_state_main_thread(uint8_t button, bool down) {
@@ -239,14 +244,19 @@ static void apply_key_state_main_thread(int scancode, bool down) {
     }
     SDL_TML_RemoteKey(scancode, down);
     g_bridge.held_keys[scancode] = down ? 1 : 0;
+    if (down) {
+        g_bridge.held_key_bitmap[scancode >> 3] |= (uint8_t)(1u << (scancode & 7));
+    } else {
+        g_bridge.held_key_bitmap[scancode >> 3] &= (uint8_t)~(1u << (scancode & 7));
+    }
 }
 
 static bool has_any_held_input_main_thread(void) {
     if (g_bridge.held_buttons != 0) {
         return true;
     }
-    for (int sc = 1; sc < TMLKBM_KEY_COUNT; sc++) {
-        if (g_bridge.held_keys[sc]) {
+    for (int i = 0; i < TMLKBM_KEY_BITMAP_BYTES; i++) {
+        if (g_bridge.held_key_bitmap[i] != 0) {
             return true;
         }
     }
@@ -254,15 +264,20 @@ static bool has_any_held_input_main_thread(void) {
 }
 
 static void wifi_kbm_bridge_pump_main_thread(void) {
-    int ww = 0, wh = 0, pw = 0, ph = 0;
-    SDL_TML_GetWindowMetrics(&ww, &wh, &pw, &ph);
-    if (ww > 0 && wh > 0) {
-        atomic_store_explicit(&g_bridge.cached_win_w, ww, memory_order_relaxed);
-        atomic_store_explicit(&g_bridge.cached_win_h, wh, memory_order_relaxed);
-    }
-    if (pw > 0 && ph > 0) {
-        atomic_store_explicit(&g_bridge.cached_px_w, pw, memory_order_relaxed);
-        atomic_store_explicit(&g_bridge.cached_px_h, ph, memory_order_relaxed);
+    uint64_t now_ns = monotonic_now_ns();
+    int cached_w = atomic_load_explicit(&g_bridge.cached_win_w, memory_order_relaxed);
+    if (cached_w <= 0 || g_bridge.last_metrics_ns == 0 || (now_ns - g_bridge.last_metrics_ns) >= 250000000ULL) {
+        int ww = 0, wh = 0, pw = 0, ph = 0;
+        SDL_TML_GetWindowMetrics(&ww, &wh, &pw, &ph);
+        if (ww > 0 && wh > 0) {
+            atomic_store_explicit(&g_bridge.cached_win_w, ww, memory_order_relaxed);
+            atomic_store_explicit(&g_bridge.cached_win_h, wh, memory_order_relaxed);
+        }
+        if (pw > 0 && ph > 0) {
+            atomic_store_explicit(&g_bridge.cached_px_w, pw, memory_order_relaxed);
+            atomic_store_explicit(&g_bridge.cached_px_h, ph, memory_order_relaxed);
+        }
+        g_bridge.last_metrics_ns = now_ns;
     }
 
     queued_kbm_event_t local_events[TMLKBM_QUEUE_CAP];
@@ -272,7 +287,7 @@ static void wifi_kbm_bridge_pump_main_thread(void) {
     bool release_all = false;
     uint8_t target_buttons = 0;
     uint8_t target_bitmap[TMLKBM_KEY_BITMAP_BYTES];
-    bool has_bitmap = false;
+    bool do_reconcile = false;
     uint64_t last_rx_ns = 0;
 
     pthread_mutex_lock(&g_bridge.lock);
@@ -283,8 +298,9 @@ static void wifi_kbm_bridge_pump_main_thread(void) {
     g_bridge.pending_dx_fp16 = 0;
     g_bridge.pending_dy_fp16 = 0;
     target_buttons = g_bridge.target_mouse_buttons;
-    has_bitmap = g_bridge.has_target_bitmap;
-    if (has_bitmap) {
+    do_reconcile = g_bridge.has_target_bitmap && g_bridge.bitmap_dirty;
+    g_bridge.bitmap_dirty = false;
+    if (do_reconcile) {
         memcpy(target_bitmap, g_bridge.target_key_bitmap, sizeof(target_bitmap));
     }
     last_rx_ns = g_bridge.last_rx_ns;
@@ -330,21 +346,35 @@ static void wifi_kbm_bridge_pump_main_thread(void) {
     }
 
     if (last_rx_ns != 0 && has_any_held_input_main_thread()) {
-        uint64_t now_ns = monotonic_now_ns();
         if (now_ns > last_rx_ns && (now_ns - last_rx_ns) > TMLKBM_WATCHDOG_NS) {
             release_all_held_main_thread();
             return;
         }
     }
 
-    if (has_bitmap) {
-        for (int b = 0; b < 5; b++) {
-            bool want = (target_buttons & (uint8_t)(1u << b)) != 0;
-            apply_button_state_main_thread((uint8_t)(b + 1), want);
+    if (do_reconcile) {
+        if (target_buttons != g_bridge.held_buttons) {
+            for (int b = 0; b < 5; b++) {
+                bool want = (target_buttons & (uint8_t)(1u << b)) != 0;
+                apply_button_state_main_thread((uint8_t)(b + 1), want);
+            }
         }
-        for (int sc = 1; sc < TMLKBM_KEY_COUNT; sc++) {
-            bool want = (target_bitmap[sc >> 3] & (uint8_t)(1u << (sc & 7))) != 0;
-            apply_key_state_main_thread(sc, want);
+        for (int byte_idx = 0; byte_idx < TMLKBM_KEY_BITMAP_BYTES; byte_idx++) {
+            uint8_t diff = target_bitmap[byte_idx] ^ g_bridge.held_key_bitmap[byte_idx];
+            if (diff == 0) {
+                continue;
+            }
+            for (int bit = 0; bit < 8; bit++) {
+                if ((diff & (uint8_t)(1u << bit)) == 0) {
+                    continue;
+                }
+                int sc = (byte_idx << 3) + bit;
+                if (sc <= 0 || sc >= TMLKBM_KEY_COUNT) {
+                    continue;
+                }
+                bool want = (target_bitmap[byte_idx] & (uint8_t)(1u << bit)) != 0;
+                apply_key_state_main_thread(sc, want);
+            }
         }
     }
 }
@@ -425,6 +455,7 @@ static void handle_packet(const uint8_t *pkt, ssize_t len, const struct sockaddr
         g_bridge.target_mouse_buttons = 0;
         memset(g_bridge.target_key_bitmap, 0, sizeof(g_bridge.target_key_bitmap));
         g_bridge.has_target_bitmap = true;
+        g_bridge.bitmap_dirty = true;
         g_bridge.pending_release_all = true;
         pthread_mutex_unlock(&g_bridge.lock);
         return;
@@ -516,6 +547,7 @@ static void handle_packet(const uint8_t *pkt, ssize_t len, const struct sockaddr
                 memcpy(g_bridge.target_key_bitmap, bmp, TMLKBM_KEY_BITMAP_BYTES);
                 g_bridge.has_target_bitmap = true;
             }
+            g_bridge.bitmap_dirty = true;
         }
         pthread_mutex_unlock(&g_bridge.lock);
     }

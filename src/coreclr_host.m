@@ -164,27 +164,46 @@ static bool ensure_coreclr_booted(void) {
     crash_trace_reset();
     crash_trace_capture_stdio();
 
-    size_t total_pool = 128u * 1024u * 1024u;
-    size_t clr_pool = 112u * 1024u * 1024u;
-    size_t tramp_pool = total_pool - clr_pool;
+    static const struct {
+        size_t total_mb;
+        size_t clr_mb;
+    } kTxmTiers[] = {
+        { 256u, 224u },
+        { 192u, 168u },
+        { 128u, 112u },
+        { 64u,  56u  },
+    };
 
+    size_t total_pool = 0;
+    size_t clr_pool = 0;
+    size_t tramp_pool = 0;
     void *rx = NULL;
     void *rw = NULL;
     double ms = 0.0;
     char err_buf[512];
+    bool acquired = false;
 
-    crash_trace_step("[STEP 1] Acquiring 128 MiB TXM JIT pool via JIT26 + vm_remap...");
-    if (!jit_txm_acquire_pool(total_pool, &rx, &rw, &ms, err_buf, sizeof(err_buf))) {
-        crash_trace_step(err_buf);
-        crash_trace_step("[STEP 1b] 128 MiB pool failed; falling back to 64 MiB TXM JIT pool...");
-        total_pool = 64u * 1024u * 1024u;
-        clr_pool = 56u * 1024u * 1024u;
-        tramp_pool = total_pool - clr_pool;
-        if (!jit_txm_acquire_pool(total_pool, &rx, &rw, &ms, err_buf, sizeof(err_buf))) {
-            crash_trace_step(err_buf);
-            crash_trace_step("[CLR] Hint: If you ran 'Test JIT26' earlier, it detached StikDebug. Tap 'Attach StikDebug' first.");
-            return false;
+    for (size_t i = 0; i < sizeof(kTxmTiers) / sizeof(kTxmTiers[0]); i++) {
+        size_t cand_total = kTxmTiers[i].total_mb * 1024u * 1024u;
+        size_t cand_clr = kTxmTiers[i].clr_mb * 1024u * 1024u;
+        snprintf(msg, sizeof(msg), "[STEP 1] Acquiring %zu MiB TXM JIT pool via JIT26 + vm_remap...", kTxmTiers[i].total_mb);
+        crash_trace_step(msg);
+        if (jit_txm_acquire_pool(cand_total, &rx, &rw, &ms, err_buf, sizeof(err_buf))) {
+            total_pool = cand_total;
+            clr_pool = cand_clr;
+            tramp_pool = total_pool - clr_pool;
+            acquired = true;
+            break;
         }
+        crash_trace_step(err_buf);
+        if (strstr(err_buf, "NOT ATTACHED") != NULL || strstr(err_buf, "BLOCKED") != NULL) {
+            break;
+        }
+    }
+
+    if (!acquired) {
+        crash_trace_step("[CLR] Hint: If you ran 'Test JIT26' earlier, it detached StikDebug. Tap 'Attach StikDebug' first.");
+        return false;
     }
 
     crash_trace_set_txm_range(rx, rw, total_pool);
@@ -268,14 +287,40 @@ static bool ensure_coreclr_booted(void) {
         set_err_writer(coreclr_error_writer);
     }
 
+    size_t avail_mb = jit_get_available_memory_mb();
+    size_t gc_limit_mb = 4096u;
+    if (avail_mb >= 4096u) {
+        gc_limit_mb = (avail_mb * 70u) / 100u;
+        if (gc_limit_mb < 4096u) gc_limit_mb = 4096u;
+        if (gc_limit_mb > 6144u) gc_limit_mb = 6144u;
+        gc_limit_mb &= ~(size_t)63u;
+    } else if (avail_mb > 0) {
+        gc_limit_mb = (avail_mb * 65u) / 100u;
+        if (gc_limit_mb < 1536u) gc_limit_mb = 1536u;
+        if (gc_limit_mb > 4096u) gc_limit_mb = 4096u;
+        gc_limit_mb &= ~(size_t)63u;
+    }
+    uint64_t gc_limit_bytes = (uint64_t)gc_limit_mb * 1024ULL * 1024ULL;
+    char gc_limit_hex[32];
+    snprintf(gc_limit_hex, sizeof(gc_limit_hex), "0x%llx", (unsigned long long)gc_limit_bytes);
+
     setenv("DOTNET_EnableDiagnostics", "0", 1);
     setenv("DOTNET_EnableWriteXorExecute", "1", 1);
-    setenv("DOTNET_GCHeapHardLimit", "0x100000000", 1);
+    setenv("DOTNET_GCHeapHardLimit", gc_limit_hex, 1);
+    setenv("DOTNET_gcServer", "0", 1);
+    setenv("DOTNET_gcConcurrent", "1", 1);
     setenv("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "0", 1);
     setenv("DOTNET_ReadyToRun", "0", 1);
     setenv("DOTNET_TieredCompilation", "0", 1);
     setenv("DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK", "1", 1);
-    crash_trace_step("[STEP 6] TXM pool set, error writer set, env vars configured.");
+    snprintf(
+        msg,
+        sizeof(msg),
+        "[STEP 6] TXM pool set, error writer set, GC limit=%zu MiB (avail=%zu MiB, concurrent workstation GC).",
+        gc_limit_mb,
+        avail_mb
+    );
+    crash_trace_step(msg);
 
     NSUInteger tpaCount = 0;
     NSString *tpaList = build_tpa_list(frameworksDir, dotnetDir, &tpaCount);

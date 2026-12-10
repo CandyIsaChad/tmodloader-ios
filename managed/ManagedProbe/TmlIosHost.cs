@@ -4,6 +4,7 @@ using MonoMod.RuntimeDetour;
 using System.Collections;
 using System.Collections.Concurrent;
 using System.Reflection;
+using System.Runtime;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Loader;
@@ -205,6 +206,17 @@ public static class TmlIosHost
                 "-savedirectory", terrariaSaveDir,
                 "-tmlsavedirectory", s_tmlDir,
             };
+
+            SteamBridge.ShutdownForGameplay();
+            try
+            {
+                GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency;
+            }
+            catch (Exception gcEx)
+            {
+                Log($"[TmlHost] Warning: Could not set GC LatencyMode: {gcEx.Message}");
+            }
+            Log($"[TmlHost] GC tuned: LatencyMode={GCSettings.LatencyMode}, ServerGC={GCSettings.IsServerGC}");
 
             Log($"[TmlHost] Invoking Terraria.Program.LaunchGame on UIKit main thread (cwd={s_tmlDir}, content={s_terrariaContentDir})...");
             launchGame.Invoke(null, new object[] { args, false });

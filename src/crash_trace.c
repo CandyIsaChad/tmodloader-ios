@@ -313,6 +313,17 @@ void crash_trace_capture_stdio(void) {
     setvbuf(stderr, NULL, _IONBF, 0);
 }
 
+void crash_trace_enter_gameplay_mode(void) {
+    fflush(stdout);
+    fflush(stderr);
+    int devnull = open("/dev/null", O_WRONLY);
+    if (devnull >= 0) {
+        dup2(devnull, STDOUT_FILENO);
+        close(devnull);
+    }
+    setvbuf(stderr, NULL, _IOLBF, 4096);
+}
+
 void crash_trace_reset(void) {
     if (g_trace_path[0] == '\0') {
         return;
