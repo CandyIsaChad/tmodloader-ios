@@ -168,8 +168,6 @@ static bool ensure_coreclr_booted(void) {
         size_t total_mb;
         size_t clr_mb;
     } kTxmTiers[] = {
-        { 256u, 224u },
-        { 192u, 168u },
         { 128u, 112u },
         { 64u,  56u  },
     };
@@ -288,16 +286,16 @@ static bool ensure_coreclr_booted(void) {
     }
 
     size_t avail_mb = jit_get_available_memory_mb();
-    size_t gc_limit_mb = 4096u;
+    size_t gc_limit_mb = 3072u;
     if (avail_mb >= 4096u) {
-        gc_limit_mb = (avail_mb * 70u) / 100u;
-        if (gc_limit_mb < 4096u) gc_limit_mb = 4096u;
-        if (gc_limit_mb > 6144u) gc_limit_mb = 6144u;
+        gc_limit_mb = (avail_mb * 48u) / 100u;
+        if (gc_limit_mb < 2560u) gc_limit_mb = 2560u;
+        if (gc_limit_mb > 4096u) gc_limit_mb = 4096u;
         gc_limit_mb &= ~(size_t)63u;
     } else if (avail_mb > 0) {
-        gc_limit_mb = (avail_mb * 65u) / 100u;
-        if (gc_limit_mb < 1536u) gc_limit_mb = 1536u;
-        if (gc_limit_mb > 4096u) gc_limit_mb = 4096u;
+        gc_limit_mb = (avail_mb * 50u) / 100u;
+        if (gc_limit_mb < 1024u) gc_limit_mb = 1024u;
+        if (gc_limit_mb > 2560u) gc_limit_mb = 2560u;
         gc_limit_mb &= ~(size_t)63u;
     }
     uint64_t gc_limit_bytes = (uint64_t)gc_limit_mb * 1024ULL * 1024ULL;
@@ -309,6 +307,7 @@ static bool ensure_coreclr_booted(void) {
     setenv("DOTNET_GCHeapHardLimit", gc_limit_hex, 1);
     setenv("DOTNET_gcServer", "0", 1);
     setenv("DOTNET_gcConcurrent", "1", 1);
+    setenv("DOTNET_GCConserveMemory", "3", 1);
     setenv("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "0", 1);
     setenv("DOTNET_ReadyToRun", "0", 1);
     setenv("DOTNET_TieredCompilation", "0", 1);
@@ -316,7 +315,7 @@ static bool ensure_coreclr_booted(void) {
     snprintf(
         msg,
         sizeof(msg),
-        "[STEP 6] TXM pool set, error writer set, GC limit=%zu MiB (avail=%zu MiB, concurrent workstation GC).",
+        "[STEP 6] TXM pool set, error writer set, GC limit=%zu MiB (avail=%zu MiB, concurrent workstation GC, conserve=3).",
         gc_limit_mb,
         avail_mb
     );

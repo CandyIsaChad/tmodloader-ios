@@ -208,15 +208,7 @@ public static class TmlIosHost
             };
 
             SteamBridge.ShutdownForGameplay();
-            try
-            {
-                GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency;
-            }
-            catch (Exception gcEx)
-            {
-                Log($"[TmlHost] Warning: Could not set GC LatencyMode: {gcEx.Message}");
-            }
-            Log($"[TmlHost] GC tuned: LatencyMode={GCSettings.LatencyMode}, ServerGC={GCSettings.IsServerGC}");
+            Log($"[TmlHost] GC mode: LatencyMode={GCSettings.LatencyMode}, ServerGC={GCSettings.IsServerGC}");
 
             Log($"[TmlHost] Invoking Terraria.Program.LaunchGame on UIKit main thread (cwd={s_tmlDir}, content={s_terrariaContentDir})...");
             launchGame.Invoke(null, new object[] { args, false });
@@ -574,6 +566,20 @@ public static class TmlIosHost
                 }
                 Log("[TmlHost] Skipped eager ForceJITOnAssembly (using on-demand RyuJIT for iOS TXM pool).");
             }), "Program.ForceJITOnAssembly");
+
+            Type? modContentType = tml.GetType("Terraria.ModLoader.ModContent", throwOnError: false);
+            MethodInfo? jitModsAsync = modContentType?.GetMethod(
+                "JITModsAsync",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
+                null,
+                new[] { typeof(CancellationToken) },
+                null
+            );
+            AddHook(jitModsAsync, new Func<Func<CancellationToken, Task>, CancellationToken, Task>((orig, token) =>
+            {
+                Log("[TmlHost] Skipped eager ModContent.JITModsAsync (using on-demand RyuJIT for iOS RAM/TXM headroom).");
+                return Task.CompletedTask;
+            }), "ModContent.JITModsAsync");
 
             MethodInfo? forceStaticAsm = progType.GetMethod("ForceStaticInitializers", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static, null, new[] { typeof(Assembly) }, null);
             AddHook(forceStaticAsm, new Action<Action<Assembly>, Assembly>((orig, asm) =>
