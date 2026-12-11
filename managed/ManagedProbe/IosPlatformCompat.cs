@@ -361,46 +361,43 @@ public static class IosPlatformCompat
                 return baseMethod;
             }
 
-            MethodInfo rootDef = baseMethod.GetBaseDefinition();
-            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-            foreach (MethodInfo candidate in tType.GetMethods(flags))
-            {
-                if (!candidate.IsVirtual || !string.Equals(candidate.Name, rootDef.Name, StringComparison.Ordinal))
-                {
-                    continue;
-                }
+            MethodInfo rootDef = (baseMethod.IsGenericMethod && !baseMethod.IsGenericMethodDefinition
+                ? baseMethod.GetGenericMethodDefinition()
+                : baseMethod).GetBaseDefinition();
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
 
-                if (baseMethod.IsGenericMethod)
+            // Walk strict subclasses only with DeclaredOnly so inherited non-overridden methods keep
+            // ReflectedType == DeclaringType and compare equal to baseMethod in LoaderUtils.HasOverride.
+            for (Type? cur = tType; cur != null && cur != declaringType; cur = cur.BaseType)
+            {
+                foreach (MethodInfo candidate in cur.GetMethods(flags))
                 {
-                    if (!candidate.IsGenericMethodDefinition)
+                    if (!candidate.IsVirtual ||
+                        candidate.IsGenericMethodDefinition != baseMethod.IsGenericMethod ||
+                        !string.Equals(candidate.Name, rootDef.Name, StringComparison.Ordinal))
                     {
                         continue;
                     }
+
                     MethodInfo candBase = candidate.GetBaseDefinition();
-                    if (candBase == rootDef ||
-                        (candBase.Module == rootDef.Module && candBase.MetadataToken == rootDef.MetadataToken))
-                    {
-                        try
-                        {
-                            return candidate.MakeGenericMethod(baseMethod.GetGenericArguments());
-                        }
-                        catch
-                        {
-                            // Continue searching if arity/constraints do not match.
-                        }
-                    }
-                }
-                else
-                {
-                    if (candidate.IsGenericMethodDefinition)
+                    if (candBase != rootDef &&
+                        (candBase.Module != rootDef.Module || candBase.MetadataToken != rootDef.MetadataToken))
                     {
                         continue;
                     }
-                    MethodInfo candBase = candidate.GetBaseDefinition();
-                    if (candBase == rootDef ||
-                        (candBase.Module == rootDef.Module && candBase.MetadataToken == rootDef.MetadataToken))
+
+                    if (!baseMethod.IsGenericMethod)
                     {
                         return candidate;
+                    }
+
+                    try
+                    {
+                        return candidate.MakeGenericMethod(baseMethod.GetGenericArguments());
+                    }
+                    catch
+                    {
+                        // Continue searching if arity/constraints do not match.
                     }
                 }
             }
@@ -414,9 +411,17 @@ public static class IosPlatformCompat
         public virtual void Ping() { }
     }
 
-    private sealed class VirtualDerivedProbe : VirtualBaseProbe
+    private class VirtualDerivedProbe : VirtualBaseProbe
     {
         public override void Ping() { }
+    }
+
+    private sealed class VirtualNonOverrideProbe : VirtualBaseProbe
+    {
+    }
+
+    private sealed class VirtualGrandChildProbe : VirtualDerivedProbe
+    {
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -425,10 +430,24 @@ public static class IosPlatformCompat
         try
         {
             MethodInfo ping = typeof(VirtualBaseProbe).GetMethod(nameof(VirtualBaseProbe.Ping))!;
-            Delegate d = ping.CreateDelegate(typeof(Action), new VirtualDerivedProbe());
-            MethodInfo resolved = d.Method;
-            bool pass = resolved.DeclaringType == typeof(VirtualDerivedProbe);
-            log($"[Compat] Delegate.Method virtual override fix: {(pass ? "PASS" : "FAIL")} ({resolved.DeclaringType?.Name}.{resolved.Name})");
+            Delegate dOverride = ping.CreateDelegate(typeof(Action), new VirtualDerivedProbe());
+            Delegate dNonOverride = ping.CreateDelegate(typeof(Action), new VirtualNonOverrideProbe());
+            Delegate dGrandChild = ping.CreateDelegate(typeof(Action), new VirtualGrandChildProbe());
+
+            MethodInfo resolvedOverride = dOverride.Method;
+            MethodInfo resolvedNonOverride = dNonOverride.Method;
+            MethodInfo resolvedGrandChild = dGrandChild.Method;
+
+            bool overrideOk = resolvedOverride != ping &&
+                resolvedOverride.DeclaringType == typeof(VirtualDerivedProbe) &&
+                resolvedOverride.ReflectedType == typeof(VirtualDerivedProbe);
+            bool nonOverrideOk = resolvedNonOverride == ping;
+            bool inheritedOk = resolvedGrandChild != ping &&
+                resolvedGrandChild.DeclaringType == typeof(VirtualDerivedProbe) &&
+                resolvedGrandChild.ReflectedType == typeof(VirtualDerivedProbe);
+            bool pass = overrideOk && nonOverrideOk && inheritedOk;
+
+            log($"[Compat] Delegate.Method virtual override fix: {(pass ? "PASS" : "FAIL")} (override={overrideOk}, nonOverrideSame={nonOverrideOk}, inherited={inheritedOk})");
         }
         catch (Exception ex)
         {

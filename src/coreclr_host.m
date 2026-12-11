@@ -312,10 +312,14 @@ static bool ensure_coreclr_booted(void) {
     setenv("DOTNET_ReadyToRun", "0", 1);
     setenv("DOTNET_TieredCompilation", "0", 1);
     setenv("DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK", "1", 1);
+    // CoreCLR defaults Apple worker/ThreadPool stacks to 1.5 MiB, which can overflow
+    // during deep modded worldgen recursion (e.g., Infernum/Calamity TileFrame cascades).
+    // Value is hexadecimal bytes (0x400000 = 4 MiB; virtual reservation, faulted on demand).
+    setenv("DOTNET_Thread_DefaultStackSize", "400000", 1);
     snprintf(
         msg,
         sizeof(msg),
-        "[STEP 6] TXM pool set, error writer set, GC limit=%zu MiB (avail=%zu MiB, concurrent workstation GC, conserve=3).",
+        "[STEP 6] TXM pool set, error writer set, GC limit=%zu MiB (avail=%zu MiB, concurrent workstation GC, conserve=3, stack=4 MiB).",
         gc_limit_mb,
         avail_mb
     );
