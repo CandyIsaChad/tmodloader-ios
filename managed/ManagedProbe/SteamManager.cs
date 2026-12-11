@@ -699,12 +699,9 @@ internal sealed partial class SteamManager
         var req = new CPublishedFile_QueryFiles_Request
         {
             appid = TmlAppId,
-            creator_appid = TmlAppId,
             page = Math.Max(1u, page),
             numperpage = Math.Clamp(numPerPage, 1u, 50u),
             query_type = queryType,
-            filetype = 0, // k_PFI_MatchingFileType_Items
-            days = days,
             search_text = searchText ?? string.Empty,
             return_kv_tags = true,
             return_tags = true,
@@ -713,6 +710,10 @@ internal sealed partial class SteamManager
             return_short_description = true,
             return_previews = true,
         };
+        if (days > 0)
+        {
+            req.days = days;
+        }
 
         if (requiredTags != null)
         {

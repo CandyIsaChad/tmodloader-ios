@@ -480,6 +480,21 @@ internal static class IosModBrowserBackend
                 token
             ).ConfigureAwait(false);
 
+            if (page == 1 && items.Count == 0 && requiredTags.Count > 0)
+            {
+                Log($"[ModBrowser] Page 1 returned 0 items with tags [{string.Join(",", requiredTags)}]; retrying without tags...");
+                (items, total) = await steam.QueryWorkshopBrowserPageAsync(
+                    page,
+                    pageSize,
+                    queryType,
+                    days,
+                    searchGeneric,
+                    null,
+                    requiredKvTags,
+                    token
+                ).ConfigureAwait(false);
+            }
+
             if (page == 1 && total > 0)
             {
                 maxPages = Math.Min(20u, (total + pageSize - 1u) / pageSize);
@@ -487,14 +502,18 @@ internal static class IosModBrowserBackend
 
             if (items.Count == 0)
             {
+                Log($"[ModBrowser] Page {page} returned 0 items (total={total}, queryType={queryType}, search='{searchGeneric}').");
                 break;
             }
 
+            int builtCount = 0;
+            string? firstSkip = null;
             foreach (PublishedFileDetails d in items)
             {
                 token.ThrowIfCancellationRequested();
-                if (!TryBuildModDownloadItem(d, out object? itemObj) || itemObj is not TModDownloadItem typed)
+                if (!TryBuildModDownloadItem(d, out object? itemObj, out string? skipReason) || itemObj is not TModDownloadItem typed)
                 {
+                    firstSkip ??= skipReason;
                     continue;
                 }
 
@@ -507,7 +526,13 @@ internal static class IosModBrowserBackend
                     }
                 }
 
+                builtCount++;
                 yield return typed;
+            }
+
+            if (page == 1)
+            {
+                Log($"[ModBrowser] Page 1: raw={items.Count}, total={total}, built={builtCount}, firstSkip={firstSkip ?? "none"}");
             }
 
             page++;
@@ -613,10 +638,15 @@ internal static class IosModBrowserBackend
     }
 
     private static bool TryBuildModDownloadItem(PublishedFileDetails d, out object? itemObj)
+        => TryBuildModDownloadItem(d, out itemObj, out _);
+
+    private static bool TryBuildModDownloadItem(PublishedFileDetails d, out object? itemObj, out string? skipReason)
     {
         itemObj = null;
+        skipReason = null;
         if (s_modDownloadItemCtor == null || s_modSideType == null || d.publishedfileid == 0 || d.banned)
         {
+            skipReason = d.banned ? "banned" : "missing-ctor-or-id";
             return false;
         }
 
@@ -631,6 +661,7 @@ internal static class IosModBrowserBackend
 
         if (!kv.TryGetValue("name", out string? modName) || string.IsNullOrWhiteSpace(modName))
         {
+            skipReason = $"no-kv-name (kvCount={kv.Count}, title='{d.title}')";
             return false;
         }
 
@@ -708,8 +739,10 @@ internal static class IosModBrowserBackend
             });
             return itemObj != null;
         }
-        catch
+        catch (Exception ex)
         {
+            Exception actual = ex is TargetInvocationException tie && tie.InnerException != null ? tie.InnerException : ex;
+            skipReason = $"ctor-ex: {actual.GetType().Name}: {actual.Message}";
             return false;
         }
     }
