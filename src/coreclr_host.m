@@ -62,6 +62,42 @@ static managed_tml_run_fn g_tml_run = NULL;
 static coreclr_steam_event_cb g_steam_event_cb = NULL;
 static coreclr_steam_prompt_cb g_steam_prompt_cb = NULL;
 
+typedef void (*tml_mem_pressure_cb)(int level);
+static tml_mem_pressure_cb g_mem_pressure_cb = NULL;
+static dispatch_source_t g_mem_pressure_source = nil;
+
+__attribute__((visibility("default")))
+int tml_get_available_memory_mb(void) {
+    return (int)jit_get_available_memory_mb();
+}
+
+__attribute__((visibility("default")))
+void tml_register_memory_pressure_callback(tml_mem_pressure_cb cb) {
+    g_mem_pressure_cb = cb;
+    if (!cb || g_mem_pressure_source) {
+        return;
+    }
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    g_mem_pressure_source = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_MEMORYPRESSURE,
+        0,
+        DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+        q
+    );
+    if (!g_mem_pressure_source) {
+        return;
+    }
+    dispatch_source_set_event_handler(g_mem_pressure_source, ^{
+        unsigned long flags = dispatch_source_get_data(g_mem_pressure_source);
+        int level = (flags & DISPATCH_MEMORYPRESSURE_CRITICAL) ? 2 : 1;
+        tml_mem_pressure_cb active = g_mem_pressure_cb;
+        if (active) {
+            active(level);
+        }
+    });
+    dispatch_resume(g_mem_pressure_source);
+}
+
 static void coreclr_error_writer(const char *message) {
     char buf[1024];
     snprintf(buf, sizeof(buf), "[CLR ERR] %s", message ? message : "(null)");
@@ -286,16 +322,18 @@ static bool ensure_coreclr_booted(void) {
     }
 
     size_t avail_mb = jit_get_available_memory_mb();
-    size_t gc_limit_mb = 3072u;
+    size_t gc_limit_mb = 2816u;
     if (avail_mb >= 4096u) {
-        gc_limit_mb = (avail_mb * 48u) / 100u;
+        // Reserve ~62% of unified iPad RAM for Metal textures, FAudio buffers, and native libs
+        // when running large 30+ mod packs (Calamity + Infernum + Thorium + MagicStorage).
+        gc_limit_mb = (avail_mb * 38u) / 100u;
         if (gc_limit_mb < 2560u) gc_limit_mb = 2560u;
-        if (gc_limit_mb > 4096u) gc_limit_mb = 4096u;
+        if (gc_limit_mb > 3200u) gc_limit_mb = 3200u;
         gc_limit_mb &= ~(size_t)63u;
     } else if (avail_mb > 0) {
-        gc_limit_mb = (avail_mb * 50u) / 100u;
+        gc_limit_mb = (avail_mb * 45u) / 100u;
         if (gc_limit_mb < 1024u) gc_limit_mb = 1024u;
-        if (gc_limit_mb > 2560u) gc_limit_mb = 2560u;
+        if (gc_limit_mb > 2304u) gc_limit_mb = 2304u;
         gc_limit_mb &= ~(size_t)63u;
     }
     uint64_t gc_limit_bytes = (uint64_t)gc_limit_mb * 1024ULL * 1024ULL;
@@ -307,7 +345,8 @@ static bool ensure_coreclr_booted(void) {
     setenv("DOTNET_GCHeapHardLimit", gc_limit_hex, 1);
     setenv("DOTNET_gcServer", "0", 1);
     setenv("DOTNET_gcConcurrent", "1", 1);
-    setenv("DOTNET_GCConserveMemory", "3", 1);
+    setenv("DOTNET_GCConserveMemory", "7", 1);
+    setenv("DOTNET_gcTrimCommitOnLowMemory", "1", 1);
     setenv("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "0", 1);
     setenv("DOTNET_ReadyToRun", "0", 1);
     setenv("DOTNET_TieredCompilation", "0", 1);
@@ -319,7 +358,7 @@ static bool ensure_coreclr_booted(void) {
     snprintf(
         msg,
         sizeof(msg),
-        "[STEP 6] TXM pool set, error writer set, GC limit=%zu MiB (avail=%zu MiB, concurrent workstation GC, conserve=3, stack=4 MiB).",
+        "[STEP 6] TXM pool set, error writer set, GC limit=%zu MiB (avail=%zu MiB, concurrent workstation GC, conserve=7, trim=1, stack=4 MiB).",
         gc_limit_mb,
         avail_mb
     );

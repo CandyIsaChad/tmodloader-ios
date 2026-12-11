@@ -16,6 +16,12 @@ public static class TmlIosHost
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void NativeLogDelegate([MarshalAs(UnmanagedType.LPUTF8Str)] string msg);
 
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void NativeMemoryPressureDelegate(int level);
+
+    private static NativeMemoryPressureDelegate? s_memPressureDelegate;
+    private static long s_lastPressureGcTick;
+
     private static readonly object s_lock = new();
     private static readonly List<Hook> s_hooks = new();
     private static readonly List<ILHook> s_ilHooks = new();
@@ -65,6 +71,12 @@ public static class TmlIosHost
     [DllImport("__Internal", CallingConvention = CallingConvention.Cdecl)]
     private static extern void tml_get_native_screen_pixels(out int w, out int h, out float scale);
 
+    [DllImport("__Internal", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int tml_get_available_memory_mb();
+
+    [DllImport("__Internal", CallingConvention = CallingConvention.Cdecl)]
+    private static extern void tml_register_memory_pressure_callback(NativeMemoryPressureDelegate cb);
+
     public static int Prepare(IntPtr docsDirPtr, IntPtr frameworksDirPtr, IntPtr logFnPtr)
     {
         lock (s_lock)
@@ -88,6 +100,7 @@ public static class TmlIosHost
                 s_terrariaContentDir = Path.Combine(s_docsDir, "Terraria", "Content");
 
                 IosPlatformCompat.EnsureApplied(Log);
+                RegisterNativeMemoryPressureHandler();
 
                 try
                 {
@@ -581,6 +594,48 @@ public static class TmlIosHost
                 return Task.CompletedTask;
             }), "ModContent.JITModsAsync");
 
+            // Reclaim dead Gen2 + LOH staging buffers at the major mod-load allocation cliffs
+            // so 30+ mod packs (Calamity + Infernum + Thorium) stay under iPadOS Jetsam limits.
+            MethodInfo? resizeArrays = modContentType?.GetMethod(
+                "ResizeArrays",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
+                null,
+                new[] { typeof(bool) },
+                null
+            );
+            AddHook(resizeArrays, new Action<Action<bool>, bool>((orig, unloading) =>
+            {
+                orig(unloading);
+                CompactAndTrimManagedHeap(unloading ? "ResizeArrays(unload)" : "ResizeArrays");
+            }), "ModContent.ResizeArrays");
+
+            Type? memTrackingType = tml.GetType("Terraria.ModLoader.Core.MemoryTracking", throwOnError: false);
+            MethodInfo? memTrackingFinish = memTrackingType?.GetMethod(
+                "Finish",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
+                null,
+                Type.EmptyTypes,
+                null
+            );
+            AddHook(memTrackingFinish, new Action<Action>(orig =>
+            {
+                orig();
+                CompactAndTrimManagedHeap("PostSetupContent");
+            }), "MemoryTracking.Finish");
+
+            MethodInfo? setupRecipes = modContentType?.GetMethod(
+                "SetupRecipes",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
+                null,
+                new[] { typeof(CancellationToken) },
+                null
+            );
+            AddHook(setupRecipes, new Action<Action<CancellationToken>, CancellationToken>((orig, token) =>
+            {
+                orig(token);
+                CompactAndTrimManagedHeap("SetupRecipes");
+            }), "ModContent.SetupRecipes");
+
             MethodInfo? forceStaticAsm = progType.GetMethod("ForceStaticInitializers", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static, null, new[] { typeof(Assembly) }, null);
             AddHook(forceStaticAsm, new Action<Action<Assembly>, Assembly>((orig, asm) =>
             {
@@ -970,6 +1025,71 @@ public static class TmlIosHost
         {
             Log($"[TmlHost] Warning: ILHook failed for {label}: {ex.Message}");
             return false;
+        }
+    }
+
+    private static void RegisterNativeMemoryPressureHandler()
+    {
+        try
+        {
+            s_memPressureDelegate ??= OnNativeMemoryPressure;
+            tml_register_memory_pressure_callback(s_memPressureDelegate);
+            Log($"[Mem] Registered iOS memory-pressure GC handler (avail={SafeGetAvailMemMb()} MB).");
+        }
+        catch (Exception ex)
+        {
+            Log($"[Mem] Warning: Could not register memory-pressure handler: {ex.Message}");
+        }
+    }
+
+    private static void OnNativeMemoryPressure(int level)
+    {
+        long now = Environment.TickCount64;
+        long prev = Volatile.Read(ref s_lastPressureGcTick);
+        if (level < 2 && now - prev < 3000)
+        {
+            return;
+        }
+        if (Interlocked.CompareExchange(ref s_lastPressureGcTick, now, prev) != prev)
+        {
+            return;
+        }
+
+        CompactAndTrimManagedHeap(level >= 2 ? "iOS-CRITICAL" : "iOS-WARN");
+    }
+
+    private static void CompactAndTrimManagedHeap(string stage)
+    {
+        try
+        {
+            long beforeHeapMb = GC.GetTotalMemory(false) / (1024 * 1024);
+            int beforeAvailMb = SafeGetAvailMemMb();
+
+            GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            GC.WaitForPendingFinalizers();
+            GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+
+            long afterHeapMb = GC.GetTotalMemory(false) / (1024 * 1024);
+            int afterAvailMb = SafeGetAvailMemMb();
+            Log($"[Mem] GC({stage}): heap {beforeHeapMb}->{afterHeapMb} MB, iOS avail {beforeAvailMb}->{afterAvailMb} MB");
+        }
+        catch
+        {
+            // Never crash from opportunistic GC logging.
+        }
+    }
+
+    private static int SafeGetAvailMemMb()
+    {
+        try
+        {
+            return tml_get_available_memory_mb();
+        }
+        catch
+        {
+            return -1;
         }
     }
 
