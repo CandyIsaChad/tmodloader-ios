@@ -207,7 +207,7 @@ public static class TmlIosHost
                 "-tmlsavedirectory", s_tmlDir,
             };
 
-            SteamBridge.ShutdownForGameplay();
+            IosModBrowserBackend.AttachLauncherSteamSession();
             Log($"[TmlHost] GC mode: LatencyMode={GCSettings.LatencyMode}, ServerGC={GCSettings.IsServerGC}");
 
             Log($"[TmlHost] Invoking Terraria.Program.LaunchGame on UIKit main thread (cwd={s_tmlDir}, content={s_terrariaContentDir})...");

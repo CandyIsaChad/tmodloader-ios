@@ -107,9 +107,9 @@ internal sealed partial class SteamManager
     private static long s_lastCdnDebugLogTick = -2000;
 
     private readonly string _docsDir;
-    private readonly Action<string> _log;
-    private readonly Action<SteamAuthStatus> _onAuthChanged;
-    private readonly Action<DownloadProgressDto> _onProgress;
+    private volatile Action<string> _log;
+    private volatile Action<SteamAuthStatus> _onAuthChanged;
+    private volatile Action<DownloadProgressDto> _onProgress;
 
     private readonly object _clientLock = new();
     private readonly SemaphoreSlim _browserConnectLock = new(1, 1);
@@ -186,6 +186,14 @@ internal sealed partial class SteamManager
 
     public SteamAuthStatus GetAuthStatus()
         => new(_connected, _loggedOn, _accountName, _steamId, _stateText);
+
+    public void RebindCallbacks(Action<string> log, Action<SteamAuthStatus>? onAuthChanged, Action<DownloadProgressDto> onProgress)
+    {
+        _log = log;
+        s_debugLogSink = log;
+        _onAuthChanged = onAuthChanged ?? (_ => { });
+        _onProgress = onProgress;
+    }
 
     public TerrariaInstallStatus GetTerrariaStatus()
     {
@@ -809,7 +817,7 @@ internal sealed partial class SteamManager
                 await _steamApps.RequestFreeLicense(TmlAppId).ToTask().WaitAsync(ct).ConfigureAwait(false);
                 _tmlFreeLicenseRequested = true;
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
                 _log($"[WORKSHOP] RequestFreeLicense(1281930) note: {ex.Message}");
             }
@@ -825,7 +833,7 @@ internal sealed partial class SteamManager
                 workshopDepotId = parsedWorkshopDepot;
             }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             _log($"[WORKSHOP] Using default workshop depot {workshopDepotId} ({ex.Message})");
         }
@@ -1203,7 +1211,7 @@ internal sealed partial class SteamManager
                 await RequestCdnAuthTokenAsync(appId, depotId, server.Host, ct).ConfigureAwait(false);
                 lastError = ex;
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
                 if (!string.IsNullOrEmpty(server.Host))
                 {
@@ -1514,7 +1522,7 @@ internal sealed partial class SteamManager
                 await RequestCdnAuthTokenAsync(appId, depotId, server.Host, ct).ConfigureAwait(false);
                 lastErr = ex;
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
                 if (!string.IsNullOrEmpty(server.Host))
                 {

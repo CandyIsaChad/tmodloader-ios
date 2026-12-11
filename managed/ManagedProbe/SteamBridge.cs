@@ -320,6 +320,36 @@ public static class SteamBridge
         });
     }
 
+    internal static SteamManager? TakeSteamManagerForGame(Action<string> log, Action<DownloadProgressDto> onProgress)
+    {
+        lock (s_opLock)
+        {
+            // Keep any in-flight auto-login running so the session finishes seamlessly;
+            // only cancel active launcher download/search operations.
+            bool isAuthOp = s_activeOpName is "try_auto_login" or "login_qr" or "login_credentials";
+            if (s_activeCts != null && !isAuthOp)
+            {
+                try { s_activeCts.Cancel(); } catch { }
+            }
+            CancelPendingPromptsLocked();
+        }
+
+        lock (s_initLock)
+        {
+            s_eventCb = null;
+            s_promptCb = null;
+            SteamManager? steam = s_steam;
+            s_steam = null;
+            if (steam != null)
+            {
+                steam.RebindCallbacks(log, null, onProgress);
+                SteamAuthStatus st = steam.GetAuthStatus();
+                log($"[SteamBridge] Carried live Steam session into tModLoader (loggedOn={st.LoggedOn}, account={st.AccountName ?? "none"}).");
+            }
+            return steam;
+        }
+    }
+
     public static void ShutdownForGameplay()
     {
         CancelActiveOperation();
