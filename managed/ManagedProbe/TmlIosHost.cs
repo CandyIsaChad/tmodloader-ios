@@ -628,6 +628,9 @@ public static class TmlIosHost
 
         // 10. Unlock native iPad Retina resolutions via FNA & Main hooks.
         InstallFnaResolutionHooks();
+
+        // 11. Wire in-game "Download Mods" (UIModBrowser / WorkshopBrowserModule) to SteamKit2.
+        IosModBrowserBackend.Install(tml, s_docsDir, s_hooks, s_ilHooks, Log);
     }
 
     private static void InstallFnaResolutionHooks()
@@ -635,15 +638,29 @@ public static class TmlIosHost
         s_mainType = s_tmlAssembly?.GetType("Terraria.Main", throwOnError: false);
         if (s_mainType != null)
         {
-            MethodInfo? loadSettings = s_mainType.GetMethod("LoadSettings", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static, null, Type.EmptyTypes, null);
+            MethodInfo? loadSettings = s_mainType.GetMethod(
+                "LoadSettings",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static,
+                null,
+                Type.EmptyTypes,
+                null
+            );
             MethodInfo? applyMaxRes = typeof(TmlIosHost).GetMethod(nameof(ApplyIosMaxResolutionLimits), BindingFlags.Public | BindingFlags.Static, null, Type.EmptyTypes, null);
             if (loadSettings != null && applyMaxRes != null)
             {
                 AddILHook(loadSettings, il =>
                 {
                     var c = new ILCursor(il);
-                    c.Emit(OpCodes.Call, applyMaxRes);
+                    while (c.TryGotoNext(MoveType.Before, instr => instr.OpCode == OpCodes.Ret))
+                    {
+                        c.Emit(OpCodes.Call, applyMaxRes);
+                        c.Index++;
+                    }
                 }, "Main.LoadSettings");
+            }
+            else
+            {
+                Log("[TmlHost] Warning: Could not locate Terraria.Main.LoadSettings() for resolution unlock.");
             }
         }
 
@@ -717,12 +734,14 @@ public static class TmlIosHost
 
         int maxW = Math.Max(1920, s_nativeScreenW);
         int maxH = Math.Max(1200, s_nativeScreenH);
+        int rtMaxSize = maxW + (200 * 2 * maxW / 1920);
 
         SetStaticMember(s_mainType, "maxScreenW", maxW);
         SetStaticMember(s_mainType, "maxScreenH", maxH);
+        SetStaticMember(s_mainType, "_renderTargetMaxSize", rtMaxSize);
         SetStaticMember(s_mainType, "Support4K", true);
         SetStaticMember(s_mainType, "Support8K", true);
-        Log($"[TmlHost] Unlocked max resolution to {maxW}x{maxH} (Support4K=true, Support8K=true)");
+        Log($"[TmlHost] Unlocked max resolution to {maxW}x{maxH} (rtMax={rtMaxSize}, Support4K=true, Support8K=true)");
     }
 
     public static object CreateNativeDisplayMode()
@@ -815,6 +834,18 @@ public static class TmlIosHost
             foreach (var entry in allModes)
             {
                 modeList.Add(entry.Mode);
+            }
+
+            try
+            {
+                FieldInfo? curModeField =
+                    adapter.GetType().GetField("currentDisplayMode", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic) ??
+                    adapter.GetType().GetField("<CurrentDisplayMode>k__BackingField", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                curModeField?.SetValue(adapter, CreateNativeDisplayMode());
+            }
+            catch
+            {
+                // Ignore if FNA GraphicsAdapter computes CurrentDisplayMode dynamically.
             }
         }
     }

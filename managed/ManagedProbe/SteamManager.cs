@@ -112,6 +112,7 @@ internal sealed partial class SteamManager
     private readonly Action<DownloadProgressDto> _onProgress;
 
     private readonly object _clientLock = new();
+    private readonly SemaphoreSlim _browserConnectLock = new(1, 1);
     private SteamClient? _steamClient;
     private CallbackManager? _callbackManager;
     private SteamUser? _steamUser;
@@ -604,6 +605,188 @@ internal sealed partial class SteamManager
 
         _log($"[WORKSHOP] Search '{trimmed}' (page {Math.Max(1, page)}) returned {results.Count} items.");
         return results;
+    }
+
+    public async Task EnsureConnectedForBrowserAsync(CancellationToken ct)
+    {
+        if (_loggedOn && _connected && _publishedFile != null)
+        {
+            return;
+        }
+
+        await _browserConnectLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (_loggedOn && _connected && _publishedFile != null)
+            {
+                return;
+            }
+
+            bool restored = await TryAutoLoginAsync(ct).ConfigureAwait(false);
+            if (restored && _loggedOn)
+            {
+                return;
+            }
+
+            _log("[ModBrowser] Connecting to Steam anonymously for Workshop browsing...");
+            await EnsureConnectedAsync(ct).ConfigureAwait(false);
+            EResult anonRes = await LogOnAnonymousAsync(ct).ConfigureAwait(false);
+            if (anonRes != EResult.OK)
+            {
+                throw new InvalidOperationException($"Steam anonymous logon failed: {anonRes}");
+            }
+        }
+        finally
+        {
+            _browserConnectLock.Release();
+        }
+    }
+
+    private async Task<EResult> LogOnAnonymousAsync(CancellationToken ct)
+    {
+        if (_steamUser == null)
+        {
+            throw new InvalidOperationException("SteamUser handler not available.");
+        }
+
+        var tcs = new TaskCompletionSource<SteamUser.LoggedOnCallback>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _logOnTcs = tcs;
+
+        _steamUser.LogOnAnonymous();
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(s_logOnTimeout);
+        SteamUser.LoggedOnCallback cb;
+        try
+        {
+            cb = await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException("Timed out waiting for Steam anonymous LogOn response.");
+        }
+
+        if (cb.Result == EResult.OK)
+        {
+            string steamIdStr = cb.ClientSteamID?.ConvertToUInt64().ToString(CultureInfo.InvariantCulture) ?? string.Empty;
+            SetAuthState(true, true, "anonymous", steamIdStr, "Connected anonymously");
+            _log($"[STEAM] Connected anonymously (SteamID={steamIdStr}, CellID={cb.CellID}).");
+        }
+        else
+        {
+            SetAuthState(_connected, false, null, null, $"Anonymous sign-in error: {cb.Result}");
+        }
+
+        return cb.Result;
+    }
+
+    public async Task<(List<PublishedFileDetails> Items, uint Total)> QueryWorkshopBrowserPageAsync(
+        uint page,
+        uint numPerPage,
+        uint queryType,
+        uint days,
+        string? searchText,
+        IReadOnlyList<string>? requiredTags,
+        IReadOnlyList<(string Key, string Value)>? requiredKvTags,
+        CancellationToken ct)
+    {
+        await EnsureConnectedForBrowserAsync(ct).ConfigureAwait(false);
+        if (_publishedFile == null)
+        {
+            throw new InvalidOperationException("PublishedFile service is unavailable.");
+        }
+
+        var req = new CPublishedFile_QueryFiles_Request
+        {
+            appid = TmlAppId,
+            creator_appid = TmlAppId,
+            page = Math.Max(1u, page),
+            numperpage = Math.Clamp(numPerPage, 1u, 50u),
+            query_type = queryType,
+            filetype = 0, // k_PFI_MatchingFileType_Items
+            days = days,
+            search_text = searchText ?? string.Empty,
+            return_kv_tags = true,
+            return_tags = true,
+            return_children = true,
+            return_metadata = true,
+            return_short_description = true,
+            return_previews = true,
+        };
+
+        if (requiredTags != null)
+        {
+            foreach (string tag in requiredTags)
+            {
+                if (!string.IsNullOrWhiteSpace(tag))
+                {
+                    req.requiredtags.Add(tag);
+                }
+            }
+        }
+
+        if (requiredKvTags != null)
+        {
+            foreach ((string key, string value) in requiredKvTags)
+            {
+                if (!string.IsNullOrWhiteSpace(key) && !string.IsNullOrWhiteSpace(value))
+                {
+                    req.required_kv_tags.Add(new CPublishedFile_QueryFiles_Request.KVTag
+                    {
+                        key = key,
+                        value = value,
+                    });
+                }
+            }
+        }
+
+        SteamUnifiedMessages.ServiceMethodResponse<CPublishedFile_QueryFiles_Response> resp =
+            await _publishedFile.QueryFiles(req).ToTask().WaitAsync(ct).ConfigureAwait(false);
+        if (resp.Result != EResult.OK)
+        {
+            throw new InvalidOperationException($"Workshop query failed: {resp.Result}");
+        }
+
+        return (resp.Body.publishedfiledetails, resp.Body.total);
+    }
+
+    public async Task<List<PublishedFileDetails>> GetWorkshopDetailsBatchAsync(
+        IReadOnlyList<ulong> ids,
+        CancellationToken ct)
+    {
+        if (ids.Count == 0)
+        {
+            return new List<PublishedFileDetails>();
+        }
+
+        await EnsureConnectedForBrowserAsync(ct).ConfigureAwait(false);
+        if (_publishedFile == null)
+        {
+            throw new InvalidOperationException("PublishedFile service is unavailable.");
+        }
+
+        var req = new CPublishedFile_GetDetails_Request
+        {
+            appid = TmlAppId,
+            includechildren = true,
+            includekvtags = true,
+            includetags = true,
+            includemetadata = true,
+            short_description = true,
+        };
+        foreach (ulong id in ids)
+        {
+            req.publishedfileids.Add(id);
+        }
+
+        SteamUnifiedMessages.ServiceMethodResponse<CPublishedFile_GetDetails_Response> resp =
+            await _publishedFile.GetDetails(req).ToTask().WaitAsync(ct).ConfigureAwait(false);
+        if (resp.Result != EResult.OK)
+        {
+            throw new InvalidOperationException($"Workshop GetDetails failed: {resp.Result}");
+        }
+
+        return resp.Body.publishedfiledetails;
     }
 
     public async Task<List<InstalledModDto>> InstallWorkshopItemAsync(string input, CancellationToken ct)
