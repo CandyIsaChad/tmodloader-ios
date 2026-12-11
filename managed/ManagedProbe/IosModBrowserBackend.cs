@@ -39,10 +39,10 @@ internal static class IosModBrowserBackend
     private static MethodInfo? s_progressUpdateProgress;
     private static Version s_tmlVersion = new(2026, 10);
 
-    private delegate bool GetModIdOrig<TModFile, TModPubId>(object self, TModFile modFile, out TModPubId modId);
-    private delegate bool GetModIdDetour<TModFile, TModPubId>(GetModIdOrig<TModFile, TModPubId> orig, object self, TModFile modFile, out TModPubId modId);
-    private delegate List<TItem> DirectQueryOrig<TQueryParams, TItem>(object self, TQueryParams queryParams, out List<string> missingMods);
-    private delegate List<TItem> DirectQueryDetour<TQueryParams, TItem>(DirectQueryOrig<TQueryParams, TItem> orig, object self, TQueryParams queryParams, out List<string> missingMods);
+    private delegate bool GetModIdOrig<TSelf, TModFile, TModPubId>(TSelf self, TModFile modFile, out TModPubId modId);
+    private delegate bool GetModIdDetour<TSelf, TModFile, TModPubId>(GetModIdOrig<TSelf, TModFile, TModPubId> orig, TSelf self, TModFile modFile, out TModPubId modId);
+    private delegate List<TItem> DirectQueryOrig<TSelf, TQueryParams, TItem>(TSelf self, TQueryParams queryParams, out List<string> missingMods);
+    private delegate List<TItem> DirectQueryDetour<TSelf, TQueryParams, TItem>(DirectQueryOrig<TSelf, TQueryParams, TItem> orig, TSelf self, TQueryParams queryParams, out List<string> missingMods);
 
     public static void Install(
         Assembly tml,
@@ -140,8 +140,8 @@ internal static class IosModBrowserBackend
                 {
                     MethodInfo detourMethod = typeof(IosModBrowserBackend)
                         .GetMethod(nameof(HookGetModIdFromLocalFiles), BindingFlags.NonPublic | BindingFlags.Static)!
-                        .MakeGenericMethod(tmodFileType, s_modPubIdType);
-                    Type delType = typeof(GetModIdDetour<,>).MakeGenericType(tmodFileType, s_modPubIdType);
+                        .MakeGenericMethod(browserModuleType, tmodFileType, s_modPubIdType);
+                    Type delType = typeof(GetModIdDetour<,,>).MakeGenericType(browserModuleType, tmodFileType, s_modPubIdType);
                     AddHook(hooks, getModIdMethod, Delegate.CreateDelegate(delType, detourMethod), "WorkshopBrowserModule.GetModIdFromLocalFiles");
                 }
             }
@@ -160,9 +160,9 @@ internal static class IosModBrowserBackend
                 {
                     MethodInfo detourMethod = typeof(IosModBrowserBackend)
                         .GetMethod(nameof(HookDoesItemNeedUpdate), BindingFlags.NonPublic | BindingFlags.Static)!
-                        .MakeGenericMethod(s_modPubIdType, localModType);
-                    Type origType = typeof(Func<,,,>).MakeGenericType(typeof(object), s_modPubIdType, localModType, typeof(Version), typeof(bool));
-                    Type delType = typeof(Func<,,,,>).MakeGenericType(origType, typeof(object), s_modPubIdType, localModType, typeof(Version), typeof(bool));
+                        .MakeGenericMethod(browserModuleType, s_modPubIdType, localModType);
+                    Type origType = typeof(Func<,,,>).MakeGenericType(browserModuleType, s_modPubIdType, localModType, typeof(Version), typeof(bool));
+                    Type delType = typeof(Func<,,,,>).MakeGenericType(origType, browserModuleType, s_modPubIdType, localModType, typeof(Version), typeof(bool));
                     AddHook(hooks, needUpdateMethod, Delegate.CreateDelegate(delType, detourMethod), "WorkshopBrowserModule.DoesItemNeedUpdate");
                 }
             }
@@ -179,9 +179,9 @@ internal static class IosModBrowserBackend
             {
                 MethodInfo detourMethod = typeof(IosModBrowserBackend)
                     .GetMethod(nameof(HookDoesAppNeedRestart), BindingFlags.NonPublic | BindingFlags.Static)!
-                    .MakeGenericMethod(s_modPubIdType);
-                Type origType = typeof(Func<,,>).MakeGenericType(typeof(object), s_modPubIdType, typeof(bool));
-                Type delType = typeof(Func<,,,>).MakeGenericType(origType, typeof(object), s_modPubIdType, typeof(bool));
+                    .MakeGenericMethod(browserModuleType, s_modPubIdType);
+                Type origType = typeof(Func<,,>).MakeGenericType(browserModuleType, s_modPubIdType, typeof(bool));
+                Type delType = typeof(Func<,,,>).MakeGenericType(origType, browserModuleType, s_modPubIdType, typeof(bool));
                 AddHook(hooks, needRestartMethod, Delegate.CreateDelegate(delType, detourMethod), "WorkshopBrowserModule.DoesAppNeedRestartToReinstallItem");
             }
 
@@ -197,10 +197,10 @@ internal static class IosModBrowserBackend
             {
                 MethodInfo detourMethod = typeof(IosModBrowserBackend)
                     .GetMethod(nameof(HookQueryBrowser), BindingFlags.NonPublic | BindingFlags.Static)!
-                    .MakeGenericMethod(queryParamsType, s_modDownloadItemType);
+                    .MakeGenericMethod(browserModuleType, queryParamsType, s_modDownloadItemType);
                 Type asyncEnumType = typeof(IAsyncEnumerable<>).MakeGenericType(s_modDownloadItemType);
-                Type origType = typeof(Func<,,,>).MakeGenericType(typeof(object), queryParamsType, typeof(CancellationToken), asyncEnumType);
-                Type delType = typeof(Func<,,,,>).MakeGenericType(origType, typeof(object), queryParamsType, typeof(CancellationToken), asyncEnumType);
+                Type origType = typeof(Func<,,,>).MakeGenericType(browserModuleType, queryParamsType, typeof(CancellationToken), asyncEnumType);
+                Type delType = typeof(Func<,,,,>).MakeGenericType(origType, browserModuleType, queryParamsType, typeof(CancellationToken), asyncEnumType);
                 AddHook(hooks, queryBrowserMethod, Delegate.CreateDelegate(delType, detourMethod), "WorkshopBrowserModule.QueryBrowser");
             }
 
@@ -216,8 +216,8 @@ internal static class IosModBrowserBackend
             {
                 MethodInfo detourMethod = typeof(IosModBrowserBackend)
                     .GetMethod(nameof(HookDirectQueryItems), BindingFlags.NonPublic | BindingFlags.Static)!
-                    .MakeGenericMethod(queryParamsType, s_modDownloadItemType);
-                Type delType = typeof(DirectQueryDetour<,>).MakeGenericType(queryParamsType, s_modDownloadItemType);
+                    .MakeGenericMethod(browserModuleType, queryParamsType, s_modDownloadItemType);
+                Type delType = typeof(DirectQueryDetour<,,>).MakeGenericType(browserModuleType, queryParamsType, s_modDownloadItemType);
                 AddHook(hooks, directQueryMethod, Delegate.CreateDelegate(delType, detourMethod), "WorkshopBrowserModule.DirectQueryItems");
             }
 
@@ -304,9 +304,9 @@ internal static class IosModBrowserBackend
         }
     }
 
-    private static bool HookGetModIdFromLocalFiles<TModFile, TModPubId>(
-        GetModIdOrig<TModFile, TModPubId> orig,
-        object self,
+    private static bool HookGetModIdFromLocalFiles<TSelf, TModFile, TModPubId>(
+        GetModIdOrig<TSelf, TModFile, TModPubId> orig,
+        TSelf self,
         TModFile modFile,
         out TModPubId modId)
     {
@@ -347,9 +347,9 @@ internal static class IosModBrowserBackend
         return false;
     }
 
-    private static bool HookDoesItemNeedUpdate<TModPubId, TLocalMod>(
-        Func<object, TModPubId, TLocalMod, Version, bool> orig,
-        object self,
+    private static bool HookDoesItemNeedUpdate<TSelf, TModPubId, TLocalMod>(
+        Func<TSelf, TModPubId, TLocalMod, Version, bool> orig,
+        TSelf self,
         TModPubId modId,
         TLocalMod installed,
         Version webVersion)
@@ -367,21 +367,22 @@ internal static class IosModBrowserBackend
         return false;
     }
 
-    private static bool HookDoesAppNeedRestart<TModPubId>(
-        Func<object, TModPubId, bool> orig,
-        object self,
+    private static bool HookDoesAppNeedRestart<TSelf, TModPubId>(
+        Func<TSelf, TModPubId, bool> orig,
+        TSelf self,
         TModPubId modId)
     {
         return false;
     }
 
-    private static async IAsyncEnumerable<TModDownloadItem> HookQueryBrowser<TQueryParams, TModDownloadItem>(
-        Func<object, TQueryParams, CancellationToken, IAsyncEnumerable<TModDownloadItem>> orig,
-        object self,
+    private static async IAsyncEnumerable<TModDownloadItem> HookQueryBrowser<TSelf, TQueryParams, TModDownloadItem>(
+        Func<TSelf, TQueryParams, CancellationToken, IAsyncEnumerable<TModDownloadItem>> orig,
+        TSelf self,
         TQueryParams queryParams,
         [EnumeratorCancellation] CancellationToken token)
     {
-        EnsureInstalledCacheInitialized(self);
+        Log("[ModBrowser] QueryBrowser started.");
+        EnsureInstalledCacheInitialized(self!);
         SteamManager steam = GetOrCreateSteamManager();
 
         object boxedParams = queryParams!;
@@ -514,9 +515,9 @@ internal static class IosModBrowserBackend
         while (page <= maxPages);
     }
 
-    private static List<TModDownloadItem> HookDirectQueryItems<TQueryParams, TModDownloadItem>(
-        DirectQueryOrig<TQueryParams, TModDownloadItem> orig,
-        object self,
+    private static List<TModDownloadItem> HookDirectQueryItems<TSelf, TQueryParams, TModDownloadItem>(
+        DirectQueryOrig<TSelf, TQueryParams, TModDownloadItem> orig,
+        TSelf self,
         TQueryParams queryParams,
         out List<string> missingMods)
     {

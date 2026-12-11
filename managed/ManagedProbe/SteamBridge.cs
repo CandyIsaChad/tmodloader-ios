@@ -293,7 +293,7 @@ public static class SteamBridge
             {
                 await work(cts.Token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (cts.IsCancellationRequested)
             {
                 Log($"[SteamBridge] Operation '{opName}' cancelled.");
                 EmitProgress(0.0, "Cancelled", busy: false);
