@@ -6,8 +6,12 @@
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
+#include <mach/vm_statistics.h>
 #include <malloc/malloc.h>
 #include <pthread.h>
+
+extern void *objc_autoreleasePoolPush(void);
+extern void objc_autoreleasePoolPop(void *pool);
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -74,8 +78,75 @@ int tml_get_available_memory_mb(void) {
 }
 
 __attribute__((visibility("default")))
+void *tml_autorelease_push(void) {
+    return objc_autoreleasePoolPush();
+}
+
+__attribute__((visibility("default")))
+void tml_autorelease_pop(void *pool) {
+    objc_autoreleasePoolPop(pool);
+}
+
+__attribute__((visibility("default")))
 int tml_trim_native_memory(void) {
     malloc_zone_pressure_relief(NULL, 0);
+
+    uint64_t metal_bytes = 0;
+    uint64_t malloc_bytes = 0;
+    uint64_t anon_bytes = 0;
+    uint64_t other_bytes = 0;
+    vm_address_t addr = 0;
+    vm_size_t size = 0;
+    natural_t depth = 1;
+    while (1) {
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        kern_return_t kr = vm_region_recurse_64(
+            mach_task_self(), &addr, &size, &depth,
+            (vm_region_recurse_info_t)&info, &count
+        );
+        if (kr != KERN_SUCCESS) {
+            break;
+        }
+        if (info.is_submap) {
+            depth++;
+            continue;
+        }
+        uint64_t dirty = (uint64_t)(info.pages_dirtied + info.pages_swapped_out) * (uint64_t)vm_page_size;
+        if (dirty > 0) {
+            unsigned int tag = info.user_tag;
+            if (tag == VM_MEMORY_IOACCELERATOR || tag == VM_MEMORY_IOSURFACE) {
+                metal_bytes += dirty;
+            } else if ((tag >= VM_MEMORY_MALLOC && tag <= VM_MEMORY_MALLOC_LARGE_REUSABLE)
+#ifdef VM_MEMORY_MALLOC_NANO
+                       || tag == VM_MEMORY_MALLOC_NANO
+#endif
+#ifdef VM_MEMORY_MALLOC_MEDIUM
+                       || tag == VM_MEMORY_MALLOC_MEDIUM
+#endif
+            ) {
+                malloc_bytes += dirty;
+            } else if (tag == 0) {
+                anon_bytes += dirty;
+            } else {
+                other_bytes += dirty;
+            }
+        }
+        addr += size;
+    }
+
+    char vm_msg[256];
+    snprintf(
+        vm_msg,
+        sizeof(vm_msg),
+        "[MemVM] dirty+swap: Metal=%llu MB, Malloc=%llu MB, Anon/CLR=%llu MB, Other=%llu MB",
+        (unsigned long long)(metal_bytes / (1024ULL * 1024ULL)),
+        (unsigned long long)(malloc_bytes / (1024ULL * 1024ULL)),
+        (unsigned long long)(anon_bytes / (1024ULL * 1024ULL)),
+        (unsigned long long)(other_bytes / (1024ULL * 1024ULL))
+    );
+    crash_trace_step(vm_msg);
+
     task_vm_info_data_t vmInfo;
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vmInfo, &count) == KERN_SUCCESS) {

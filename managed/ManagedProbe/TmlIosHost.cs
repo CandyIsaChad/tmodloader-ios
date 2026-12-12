@@ -80,10 +80,18 @@ public static class TmlIosHost
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void NativeRegisterMemoryPressureDelegate(NativeMemoryPressureDelegate cb);
 
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate IntPtr NativeAutoreleasePushDelegate();
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void NativeAutoreleasePopDelegate(IntPtr pool);
+
     private static NativeGetScreenPixelsDelegate? s_getScreenPixelsFn;
     private static NativeGetAvailableMemoryMbDelegate? s_getAvailMemMbFn;
     private static NativeTrimMemoryDelegate? s_trimNativeMemFn;
     private static NativeRegisterMemoryPressureDelegate? s_registerMemPressureFn;
+    private static NativeAutoreleasePushDelegate? s_autoreleasePushFn;
+    private static NativeAutoreleasePopDelegate? s_autoreleasePopFn;
 
     private static void ResolveMainBinaryExports()
     {
@@ -105,6 +113,14 @@ public static class TmlIosHost
             if (s_registerMemPressureFn == null && NativeLibrary.TryGetExport(main, "tml_register_memory_pressure_callback", out IntPtr pReg))
             {
                 s_registerMemPressureFn = Marshal.GetDelegateForFunctionPointer<NativeRegisterMemoryPressureDelegate>(pReg);
+            }
+            if (s_autoreleasePushFn == null && NativeLibrary.TryGetExport(main, "tml_autorelease_push", out IntPtr pPush))
+            {
+                s_autoreleasePushFn = Marshal.GetDelegateForFunctionPointer<NativeAutoreleasePushDelegate>(pPush);
+            }
+            if (s_autoreleasePopFn == null && NativeLibrary.TryGetExport(main, "tml_autorelease_pop", out IntPtr pPop))
+            {
+                s_autoreleasePopFn = Marshal.GetDelegateForFunctionPointer<NativeAutoreleasePopDelegate>(pPop);
             }
         }
         catch (Exception ex)
@@ -835,6 +851,25 @@ public static class TmlIosHost
                     c.Emit(OpCodes.Ret);
                 }, "SDL2_FNAPlatform.GetCurrentDisplayMode");
             }
+        }
+        // Drain Objective-C @autoreleasepool every Game.Tick() since FNA's RunLoop never returns
+        // to UIApplicationMain; prevents Metal/SDL_GPU/UIKit autoreleased objects from piling up.
+        Type? gameType = fnaAsm.GetType("Microsoft.Xna.Framework.Game", throwOnError: false);
+        MethodInfo? gameTick = gameType?.GetMethod("Tick", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+        if (gameTick != null && s_autoreleasePushFn != null && s_autoreleasePopFn != null)
+        {
+            AddHook(gameTick, new Action<Action<object>, object>((orig, self) =>
+            {
+                IntPtr pool = s_autoreleasePushFn();
+                try
+                {
+                    orig(self);
+                }
+                finally
+                {
+                    s_autoreleasePopFn(pool);
+                }
+            }), "Game.Tick (autoreleasepool)");
         }
     }
 
