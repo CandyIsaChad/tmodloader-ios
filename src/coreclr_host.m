@@ -5,6 +5,8 @@
 
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
+#include <mach/mach.h>
+#include <malloc/malloc.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -72,6 +74,17 @@ int tml_get_available_memory_mb(void) {
 }
 
 __attribute__((visibility("default")))
+int tml_trim_native_memory(void) {
+    malloc_zone_pressure_relief(NULL, 0);
+    task_vm_info_data_t vmInfo;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vmInfo, &count) == KERN_SUCCESS) {
+        return (int)(vmInfo.phys_footprint / (1024ULL * 1024ULL));
+    }
+    return -1;
+}
+
+__attribute__((visibility("default")))
 void tml_register_memory_pressure_callback(tml_mem_pressure_cb cb) {
     g_mem_pressure_cb = cb;
     if (!cb || g_mem_pressure_source) {
@@ -88,6 +101,7 @@ void tml_register_memory_pressure_callback(tml_mem_pressure_cb cb) {
         return;
     }
     dispatch_source_set_event_handler(g_mem_pressure_source, ^{
+        malloc_zone_pressure_relief(NULL, 0);
         unsigned long flags = dispatch_source_get_data(g_mem_pressure_source);
         int level = (flags & DISPATCH_MEMORYPRESSURE_CRITICAL) ? 2 : 1;
         tml_mem_pressure_cb active = g_mem_pressure_cb;
@@ -345,7 +359,7 @@ static bool ensure_coreclr_booted(void) {
     setenv("DOTNET_GCHeapHardLimit", gc_limit_hex, 1);
     setenv("DOTNET_gcServer", "0", 1);
     setenv("DOTNET_gcConcurrent", "1", 1);
-    setenv("DOTNET_GCConserveMemory", "7", 1);
+    setenv("DOTNET_GCConserveMemory", "9", 1);
     setenv("DOTNET_gcTrimCommitOnLowMemory", "1", 1);
     setenv("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "0", 1);
     setenv("DOTNET_ReadyToRun", "0", 1);
@@ -358,7 +372,7 @@ static bool ensure_coreclr_booted(void) {
     snprintf(
         msg,
         sizeof(msg),
-        "[STEP 6] TXM pool set, error writer set, GC limit=%zu MiB (avail=%zu MiB, concurrent workstation GC, conserve=7, trim=1, stack=4 MiB).",
+        "[STEP 6] TXM pool set, error writer set, GC limit=%zu MiB (avail=%zu MiB, concurrent workstation GC, conserve=9, trim=1, stack=4 MiB).",
         gc_limit_mb,
         avail_mb
     );

@@ -75,10 +75,14 @@ public static class TmlIosHost
     private delegate int NativeGetAvailableMemoryMbDelegate();
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int NativeTrimMemoryDelegate();
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void NativeRegisterMemoryPressureDelegate(NativeMemoryPressureDelegate cb);
 
     private static NativeGetScreenPixelsDelegate? s_getScreenPixelsFn;
     private static NativeGetAvailableMemoryMbDelegate? s_getAvailMemMbFn;
+    private static NativeTrimMemoryDelegate? s_trimNativeMemFn;
     private static NativeRegisterMemoryPressureDelegate? s_registerMemPressureFn;
 
     private static void ResolveMainBinaryExports()
@@ -93,6 +97,10 @@ public static class TmlIosHost
             if (s_getAvailMemMbFn == null && NativeLibrary.TryGetExport(main, "tml_get_available_memory_mb", out IntPtr pAvail))
             {
                 s_getAvailMemMbFn = Marshal.GetDelegateForFunctionPointer<NativeGetAvailableMemoryMbDelegate>(pAvail);
+            }
+            if (s_trimNativeMemFn == null && NativeLibrary.TryGetExport(main, "tml_trim_native_memory", out IntPtr pTrim))
+            {
+                s_trimNativeMemFn = Marshal.GetDelegateForFunctionPointer<NativeTrimMemoryDelegate>(pTrim);
             }
             if (s_registerMemPressureFn == null && NativeLibrary.TryGetExport(main, "tml_register_memory_pressure_callback", out IntPtr pReg))
             {
@@ -1126,9 +1134,23 @@ public static class TmlIosHost
             GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
             GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
 
+            int footprintMb = -1;
+            try
+            {
+                if (s_trimNativeMemFn != null)
+                {
+                    footprintMb = s_trimNativeMemFn();
+                }
+            }
+            catch
+            {
+                // Ignore native trim error.
+            }
+
             long afterHeapMb = GC.GetTotalMemory(false) / (1024 * 1024);
+            long committedMb = GC.GetGCMemoryInfo().TotalCommittedBytes / (1024 * 1024);
             int afterAvailMb = SafeGetAvailMemMb();
-            Log($"[Mem] GC({stage}): heap {beforeHeapMb}->{afterHeapMb} MB, iOS avail {beforeAvailMb}->{afterAvailMb} MB");
+            Log($"[Mem] GC({stage}): heap {beforeHeapMb}->{afterHeapMb} MB (commit={committedMb} MB), footprint={footprintMb} MB, iOS avail {beforeAvailMb}->{afterAvailMb} MB");
         }
         catch
         {
