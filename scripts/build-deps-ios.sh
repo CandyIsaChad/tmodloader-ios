@@ -411,12 +411,24 @@ if "indirectScrollGesture:" not in view_m:
 metal_m_path = pathlib.Path(sys.argv[6])
 metal_m = metal_m_path.read_text()
 if "METAL_AllocSmallTextureFromHeap" not in metal_m:
-    heap_helper = """// Sub-allocate small immutable/sprite textures from 32 MiB MTLHeaps so thousands of
-// tiny 2D mod sprites do not each incur Apple Silicon's standalone ~128 KiB IOAccelerator granularity.
+    heap_helper = """// Enable Apple Silicon hardware lossy compression (iOS 15+, Apple8+/M2/M3/M4) on private
+// color textures & render targets (~50% GPU phys_footprint reduction, hardware-transparent)
+// and sub-allocate non-RT textures <= 8 MiB out of 32 MiB MTLHeaps.
+static bool METAL_SupportsLossyFormat(MTLPixelFormat fmt)
+{
+    return fmt == MTLPixelFormatRGBA8Unorm ||
+           fmt == MTLPixelFormatRGBA8Unorm_sRGB ||
+           fmt == MTLPixelFormatBGRA8Unorm ||
+           fmt == MTLPixelFormatBGRA8Unorm_sRGB ||
+           fmt == MTLPixelFormatRGBA16Float;
+}
+
 static id<MTLTexture> METAL_AllocSmallTextureFromHeap(
     id<MTLDevice> device,
-    MTLTextureDescriptor *desc)
+    MTLTextureDescriptor *desc,
+    bool *outUsedHeap)
 {
+    *outUsedHeap = false;
     if (@available(iOS 13.0, macOS 10.15, *)) {
         if (desc.storageMode != MTLStorageModePrivate ||
             (desc.usage & MTLTextureUsageRenderTarget) != 0) {
@@ -424,7 +436,7 @@ static id<MTLTexture> METAL_AllocSmallTextureFromHeap(
         }
 
         MTLSizeAndAlign sa = [device heapTextureSizeAndAlignWithDescriptor:desc];
-        if (sa.size == 0 || sa.size > (2u * 1024u * 1024u)) {
+        if (sa.size == 0 || sa.size > (8u * 1024u * 1024u)) {
             return nil;
         }
 
@@ -471,14 +483,17 @@ static id<MTLTexture> METAL_AllocSmallTextureFromHeap(
                 [s_texHeaps addObject:newHeap];
                 tex = [newHeap newTextureWithDescriptor:desc];
                 SDL_LogInfo(SDL_LOG_CATEGORY_GPU,
-                            "[MTLHeap] Allocated 32 MiB slab #%lu (sub-allocated textures=%lu)",
+                            "[MTLHeap] Slab #%lu (32 MiB each = %lu MiB, sub-alloc tex=%lu, lossy=%d)",
                             (unsigned long)[s_texHeaps count],
-                            s_heapTexCount);
+                            (unsigned long)([s_texHeaps count] * 32u),
+                            s_heapTexCount,
+                            (int)(desc.compressionType == MTLTextureCompressionTypeLossy));
             }
         }
 
         if (tex != nil) {
             s_heapTexCount++;
+            *outUsedHeap = true;
         } else {
             desc.hazardTrackingMode = savedHazard;
         }
@@ -486,6 +501,37 @@ static id<MTLTexture> METAL_AllocSmallTextureFromHeap(
         return tex;
     }
     return nil;
+}
+
+static id<MTLTexture> METAL_AllocTextureWithLossyAndHeap(
+    id<MTLDevice> device,
+    MTLTextureDescriptor *desc)
+{
+    bool triedLossy = false;
+    if (@available(iOS 15.0, macOS 12.5, *)) {
+        if ([device supportsFamily:MTLGPUFamilyApple8] &&
+            desc.storageMode == MTLStorageModePrivate &&
+            METAL_SupportsLossyFormat(desc.pixelFormat)) {
+            desc.compressionType = MTLTextureCompressionTypeLossy;
+            triedLossy = true;
+        }
+    }
+
+    bool usedHeap = false;
+    id<MTLTexture> tex = METAL_AllocSmallTextureFromHeap(device, desc, &usedHeap);
+    if (tex == nil) {
+        tex = [device newTextureWithDescriptor:desc];
+    }
+    if (tex == nil && triedLossy) {
+        if (@available(iOS 15.0, macOS 12.5, *)) {
+            desc.compressionType = MTLTextureCompressionTypeLossless;
+        }
+        tex = METAL_AllocSmallTextureFromHeap(device, desc, &usedHeap);
+        if (tex == nil) {
+            tex = [device newTextureWithDescriptor:desc];
+        }
+    }
+    return tex;
 }
 
 // This function assumes that it's called from within an autorelease pool
@@ -499,10 +545,7 @@ static MetalTexture *METAL_INTERNAL_CreateTexture("""
     metal_m = replace_exact(
         metal_m,
         "    texture = [renderer->device newTextureWithDescriptor:textureDescriptor];",
-        """    texture = METAL_AllocSmallTextureFromHeap(renderer->device, textureDescriptor);
-    if (texture == NULL) {
-        texture = [renderer->device newTextureWithDescriptor:textureDescriptor];
-    }""",
+        "    texture = METAL_AllocTextureWithLossyAndHeap(renderer->device, textureDescriptor);",
         "SDL_gpu_metal.m newTextureWithDescriptor",
     )
     metal_m_path.write_text(metal_m)
