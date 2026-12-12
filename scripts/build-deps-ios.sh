@@ -34,14 +34,16 @@ git -C "$SRC_DIR/SDL" checkout -- \
     src/video/uikit/SDL_uikitviewcontroller.m \
     src/video/uikit/SDL_uikitwindow.m \
     src/video/uikit/SDL_uikitevents.m \
-    src/video/uikit/SDL_uikitview.m 2>/dev/null || true
+    src/video/uikit/SDL_uikitview.m \
+    src/gpu/metal/SDL_gpu_metal.m 2>/dev/null || true
 
 python3 - \
     "$SRC_DIR/SDL/src/video/uikit/SDL_uikitviewcontroller.h" \
     "$SRC_DIR/SDL/src/video/uikit/SDL_uikitviewcontroller.m" \
     "$SRC_DIR/SDL/src/video/uikit/SDL_uikitwindow.m" \
     "$SRC_DIR/SDL/src/video/uikit/SDL_uikitevents.m" \
-    "$SRC_DIR/SDL/src/video/uikit/SDL_uikitview.m" << 'PYEOF'
+    "$SRC_DIR/SDL/src/video/uikit/SDL_uikitview.m" \
+    "$SRC_DIR/SDL/src/gpu/metal/SDL_gpu_metal.m" << 'PYEOF'
 import pathlib, sys
 
 def replace_exact(txt: str, old: str, new: str, label: str) -> str:
@@ -405,6 +407,105 @@ if "indirectScrollGesture:" not in view_m:
 }"""
     view_m = replace_exact(view_m, old_hover, new_hover, "SDL_uikitview.m indirectScrollGesture")
     view_m_path.write_text(view_m)
+
+metal_m_path = pathlib.Path(sys.argv[6])
+metal_m = metal_m_path.read_text()
+if "METAL_AllocSmallTextureFromHeap" not in metal_m:
+    heap_helper = """// Sub-allocate small immutable/sprite textures from 32 MiB MTLHeaps so thousands of
+// tiny 2D mod sprites do not each incur Apple Silicon's standalone ~128 KiB IOAccelerator granularity.
+static id<MTLTexture> METAL_AllocSmallTextureFromHeap(
+    id<MTLDevice> device,
+    MTLTextureDescriptor *desc)
+{
+    if (@available(iOS 13.0, macOS 10.15, *)) {
+        if (desc.storageMode != MTLStorageModePrivate ||
+            (desc.usage & MTLTextureUsageRenderTarget) != 0) {
+            return nil;
+        }
+
+        MTLSizeAndAlign sa = [device heapTextureSizeAndAlignWithDescriptor:desc];
+        if (sa.size == 0 || sa.size > (2u * 1024u * 1024u)) {
+            return nil;
+        }
+
+        MTLHazardTrackingMode savedHazard = desc.hazardTrackingMode;
+        desc.hazardTrackingMode = MTLHazardTrackingModeTracked;
+
+        static NSMutableArray<id<MTLHeap>> *s_texHeaps = nil;
+        static id<MTLDevice> s_texHeapDevice = nil;
+        static SDL_Mutex *s_texHeapLock = NULL;
+        static SDL_InitState s_texHeapInit;
+        static unsigned long s_heapTexCount = 0;
+
+        if (SDL_ShouldInit(&s_texHeapInit)) {
+            s_texHeapLock = SDL_CreateMutex();
+            SDL_SetInitialized(&s_texHeapInit, true);
+        }
+
+        SDL_LockMutex(s_texHeapLock);
+        if (s_texHeapDevice != device) {
+            s_texHeaps = [NSMutableArray array];
+            s_texHeapDevice = device;
+            s_heapTexCount = 0;
+        }
+
+        id<MTLTexture> tex = nil;
+        for (id<MTLHeap> heap in s_texHeaps) {
+            if ([heap maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
+                tex = [heap newTextureWithDescriptor:desc];
+                if (tex != nil) {
+                    break;
+                }
+            }
+        }
+
+        if (tex == nil) {
+            MTLHeapDescriptor *heapDesc = [MTLHeapDescriptor new];
+            heapDesc.type = MTLHeapTypeAutomatic;
+            heapDesc.storageMode = MTLStorageModePrivate;
+            heapDesc.cpuCacheMode = MTLCPUCacheModeDefaultCache;
+            heapDesc.hazardTrackingMode = MTLHazardTrackingModeTracked;
+            heapDesc.size = 32u * 1024u * 1024u;
+            id<MTLHeap> newHeap = [device newHeapWithDescriptor:heapDesc];
+            if (newHeap != nil) {
+                [s_texHeaps addObject:newHeap];
+                tex = [newHeap newTextureWithDescriptor:desc];
+                SDL_LogInfo(SDL_LOG_CATEGORY_GPU,
+                            "[MTLHeap] Allocated 32 MiB slab #%lu (sub-allocated textures=%lu)",
+                            (unsigned long)[s_texHeaps count],
+                            s_heapTexCount);
+            }
+        }
+
+        if (tex != nil) {
+            s_heapTexCount++;
+        } else {
+            desc.hazardTrackingMode = savedHazard;
+        }
+        SDL_UnlockMutex(s_texHeapLock);
+        return tex;
+    }
+    return nil;
+}
+
+// This function assumes that it's called from within an autorelease pool
+static MetalTexture *METAL_INTERNAL_CreateTexture("""
+    metal_m = replace_exact(
+        metal_m,
+        "// This function assumes that it's called from within an autorelease pool\nstatic MetalTexture *METAL_INTERNAL_CreateTexture(",
+        heap_helper,
+        "SDL_gpu_metal.m METAL_AllocSmallTextureFromHeap",
+    )
+    metal_m = replace_exact(
+        metal_m,
+        "    texture = [renderer->device newTextureWithDescriptor:textureDescriptor];",
+        """    texture = METAL_AllocSmallTextureFromHeap(renderer->device, textureDescriptor);
+    if (texture == NULL) {
+        texture = [renderer->device newTextureWithDescriptor:textureDescriptor];
+    }""",
+        "SDL_gpu_metal.m newTextureWithDescriptor",
+    )
+    metal_m_path.write_text(metal_m)
 PYEOF
 
 cmake -S "$SRC_DIR/SDL" -B "$BUILD_DIR/SDL" -G Ninja \
