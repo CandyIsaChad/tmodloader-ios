@@ -68,14 +68,42 @@ public static class TmlIosHost
     [ThreadStatic]
     private static bool s_suppressFatalExit;
 
-    [DllImport("__Internal", CallingConvention = CallingConvention.Cdecl)]
-    private static extern void tml_get_native_screen_pixels(out int w, out int h, out float scale);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void NativeGetScreenPixelsDelegate(out int w, out int h, out float scale);
 
-    [DllImport("__Internal", CallingConvention = CallingConvention.Cdecl)]
-    private static extern int tml_get_available_memory_mb();
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int NativeGetAvailableMemoryMbDelegate();
 
-    [DllImport("__Internal", CallingConvention = CallingConvention.Cdecl)]
-    private static extern void tml_register_memory_pressure_callback(NativeMemoryPressureDelegate cb);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void NativeRegisterMemoryPressureDelegate(NativeMemoryPressureDelegate cb);
+
+    private static NativeGetScreenPixelsDelegate? s_getScreenPixelsFn;
+    private static NativeGetAvailableMemoryMbDelegate? s_getAvailMemMbFn;
+    private static NativeRegisterMemoryPressureDelegate? s_registerMemPressureFn;
+
+    private static void ResolveMainBinaryExports()
+    {
+        try
+        {
+            IntPtr main = NativeLibrary.GetMainProgramHandle();
+            if (s_getScreenPixelsFn == null && NativeLibrary.TryGetExport(main, "tml_get_native_screen_pixels", out IntPtr pScreen))
+            {
+                s_getScreenPixelsFn = Marshal.GetDelegateForFunctionPointer<NativeGetScreenPixelsDelegate>(pScreen);
+            }
+            if (s_getAvailMemMbFn == null && NativeLibrary.TryGetExport(main, "tml_get_available_memory_mb", out IntPtr pAvail))
+            {
+                s_getAvailMemMbFn = Marshal.GetDelegateForFunctionPointer<NativeGetAvailableMemoryMbDelegate>(pAvail);
+            }
+            if (s_registerMemPressureFn == null && NativeLibrary.TryGetExport(main, "tml_register_memory_pressure_callback", out IntPtr pReg))
+            {
+                s_registerMemPressureFn = Marshal.GetDelegateForFunctionPointer<NativeRegisterMemoryPressureDelegate>(pReg);
+            }
+        }
+        catch (Exception ex)
+        {
+            Log($"[TmlHost] Warning: ResolveMainBinaryExports failed: {ex.Message}");
+        }
+    }
 
     public static int Prepare(IntPtr docsDirPtr, IntPtr frameworksDirPtr, IntPtr logFnPtr)
     {
@@ -100,16 +128,24 @@ public static class TmlIosHost
                 s_terrariaContentDir = Path.Combine(s_docsDir, "Terraria", "Content");
 
                 IosPlatformCompat.EnsureApplied(Log);
+                ResolveMainBinaryExports();
                 RegisterNativeMemoryPressureHandler();
 
                 try
                 {
-                    tml_get_native_screen_pixels(out int nw, out int nh, out float nscale);
-                    if (nw >= 800 && nh >= 600)
+                    if (s_getScreenPixelsFn != null)
                     {
-                        s_nativeScreenW = nw;
-                        s_nativeScreenH = nh;
-                        s_nativeScreenScale = nscale > 0f ? nscale : 1.0f;
+                        s_getScreenPixelsFn(out int nw, out int nh, out float nscale);
+                        if (nw >= 800 && nh >= 600)
+                        {
+                            s_nativeScreenW = nw;
+                            s_nativeScreenH = nh;
+                            s_nativeScreenScale = nscale > 0f ? nscale : 1.0f;
+                        }
+                    }
+                    else
+                    {
+                        Log("[TmlHost] Warning: tml_get_native_screen_pixels export not found in main binary.");
                     }
                 }
                 catch (Exception ex)
@@ -636,6 +672,20 @@ public static class TmlIosHost
                 CompactAndTrimManagedHeap("SetupRecipes");
             }), "ModContent.SetupRecipes");
 
+            Type? playerHooksType = tml.GetType("Terraria.Player+Hooks", throwOnError: false);
+            MethodInfo? enterWorld = playerHooksType?.GetMethod(
+                "EnterWorld",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
+                null,
+                new[] { typeof(int) },
+                null
+            );
+            AddHook(enterWorld, new Action<Action<int>, int>((orig, playerIndex) =>
+            {
+                CompactAndTrimManagedHeap("PreEnterWorld");
+                orig(playerIndex);
+            }), "Player.Hooks.EnterWorld");
+
             MethodInfo? forceStaticAsm = progType.GetMethod("ForceStaticInitializers", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static, null, new[] { typeof(Assembly) }, null);
             AddHook(forceStaticAsm, new Action<Action<Assembly>, Assembly>((orig, asm) =>
             {
@@ -1032,8 +1082,13 @@ public static class TmlIosHost
     {
         try
         {
+            if (s_registerMemPressureFn == null)
+            {
+                Log("[Mem] Warning: tml_register_memory_pressure_callback export not found in main binary.");
+                return;
+            }
             s_memPressureDelegate ??= OnNativeMemoryPressure;
-            tml_register_memory_pressure_callback(s_memPressureDelegate);
+            s_registerMemPressureFn(s_memPressureDelegate);
             Log($"[Mem] Registered iOS memory-pressure GC handler (avail={SafeGetAvailMemMb()} MB).");
         }
         catch (Exception ex)
@@ -1085,7 +1140,7 @@ public static class TmlIosHost
     {
         try
         {
-            return tml_get_available_memory_mb();
+            return s_getAvailMemMbFn != null ? s_getAvailMemMbFn() : -1;
         }
         catch
         {
