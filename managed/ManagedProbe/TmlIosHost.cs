@@ -21,6 +21,8 @@ public static class TmlIosHost
 
     private static NativeMemoryPressureDelegate? s_memPressureDelegate;
     private static long s_lastPressureGcTick;
+    private static long s_lastAvailCheckTick;
+    private static readonly ConcurrentDictionary<(MethodBase Target, MethodInfo Manipulator), byte> s_seenIlHooks = new();
 
     private static readonly object s_lock = new();
     private static readonly List<Hook> s_hooks = new();
@@ -710,6 +712,33 @@ public static class TmlIosHost
                 orig(playerIndex);
             }), "Player.Hooks.EnterWorld");
 
+            // Deduplicate repeated MonoModHooks.Modify(MethodBase, ILContext.Manipulator) calls
+            // (e.g., RagnarokMod re-hooking Thorium bosses every 30s), preventing TXM JIT/trampoline leaks.
+            Type? mmHooksType = tml.GetType("Terraria.ModLoader.MonoModHooks", throwOnError: false);
+            MethodInfo? mmModify = mmHooksType?.GetMethod(
+                "Modify",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
+                null,
+                new[] { typeof(MethodBase), typeof(ILContext.Manipulator) },
+                null
+            );
+            AddHook(mmModify, new Action<Action<MethodBase, ILContext.Manipulator>, MethodBase, ILContext.Manipulator>((orig, method, callback) =>
+            {
+                if (method != null && callback != null && !s_seenIlHooks.TryAdd((method, callback.Method), 0))
+                {
+                    return;
+                }
+                orig(method, callback);
+            }), "MonoModHooks.Modify (dedup)");
+
+            Type? modLoaderType = tml.GetType("Terraria.ModLoader.ModLoader", throwOnError: false);
+            MethodInfo? modLoaderUnload = modLoaderType?.GetMethod("Unload", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static, null, Type.EmptyTypes, null);
+            AddHook(modLoaderUnload, new Action<Action>(orig =>
+            {
+                s_seenIlHooks.Clear();
+                orig();
+            }), "ModLoader.Unload (clear ILHook dedup)");
+
             MethodInfo? forceStaticAsm = progType.GetMethod("ForceStaticInitializers", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static, null, new[] { typeof(Assembly) }, null);
             AddHook(forceStaticAsm, new Action<Action<Assembly>, Assembly>((orig, asm) =>
             {
@@ -853,7 +882,8 @@ public static class TmlIosHost
             }
         }
         // Drain Objective-C @autoreleasepool every Game.Tick() since FNA's RunLoop never returns
-        // to UIApplicationMain; prevents Metal/SDL_GPU/UIKit autoreleased objects from piling up.
+        // to UIApplicationMain; also poll os_proc_available_memory() every 15s and proactively
+        // compact/trim before iPadOS Jetsam can SIGKILL during long Hardmode sessions.
         Type? gameType = fnaAsm.GetType("Microsoft.Xna.Framework.Game", throwOnError: false);
         MethodInfo? gameTick = gameType?.GetMethod("Tick", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
         if (gameTick != null && s_autoreleasePushFn != null && s_autoreleasePopFn != null)
@@ -869,7 +899,19 @@ public static class TmlIosHost
                 {
                     s_autoreleasePopFn(pool);
                 }
-            }), "Game.Tick (autoreleasepool)");
+
+                long now = Environment.TickCount64;
+                long prevCheck = Volatile.Read(ref s_lastAvailCheckTick);
+                if (now - prevCheck >= 15000 &&
+                    Interlocked.CompareExchange(ref s_lastAvailCheckTick, now, prevCheck) == prevCheck)
+                {
+                    int availMb = SafeGetAvailMemMb();
+                    if (availMb > 0 && availMb < 700)
+                    {
+                        CompactAndTrimManagedHeap($"LowAvail({availMb}MB)");
+                    }
+                }
+            }), "Game.Tick (autoreleasepool + LowAvail guard)");
         }
     }
 
