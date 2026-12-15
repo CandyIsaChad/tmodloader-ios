@@ -794,7 +794,7 @@ public static class TmlIosHost
         // 11. Wire in-game "Download Mods" (UIModBrowser / WorkshopBrowserModule) to SteamKit2.
         IosModBrowserBackend.Install(tml, s_docsDir, s_hooks, s_ilHooks, Log);
 
-        // 12. In-game ImGui-style debug/mod menu (F10 key; full access in SP, item spawner only in MP).
+        // 12. In-game ImGui-style debug/mod menu (F10 key; full SP & MP access).
         IosDebugMenu.Install(tml, s_hooks, s_ilHooks, Log);
     }
 

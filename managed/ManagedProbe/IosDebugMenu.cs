@@ -10,11 +10,7 @@ namespace ManagedProbe;
 /// <summary>
 /// In-game ImGui-style debug/mod menu toggled with the F10 key (SDL_SCANCODE_F10).
 /// Rendered directly in Terraria's SpriteBatch so it works seamlessly with the WiFi KBM bridge,
-/// USB/Bluetooth KBM, and touch input.
-///
-/// Access policy:
-/// - Singleplayer (Main.netMode == 0): Full access (Items, Player, World, NPCs, Buffs).
-/// - Multiplayer  (Main.netMode == 1): Item Spawner only; all other tabs/cheats are locked off.
+/// USB/Bluetooth KBM, and touch input. Full access in both Singleplayer and Multiplayer.
 /// </summary>
 public static class IosDebugMenu
 {
@@ -34,11 +30,40 @@ public static class IosDebugMenu
         Vanilla = 2,
     }
 
+    private enum ItemCategory
+    {
+        All = 0,
+        Weapons = 1,
+        Tools = 2,
+        Armor = 3,
+        Accessories = 4,
+        Consumables = 5,
+        Placeables = 6,
+        Materials = 7,
+    }
+
     private enum StackPreset
     {
         One = 0,
         Ten = 1,
-        Max = 2,
+        Hundred = 2,
+        Max = 3,
+    }
+
+    private enum NpcFilter
+    {
+        All = 0,
+        Bosses = 1,
+        Town = 2,
+        Modded = 3,
+    }
+
+    private enum BuffFilter
+    {
+        All = 0,
+        Buffs = 1,
+        Debuffs = 2,
+        Modded = 3,
     }
 
     private sealed class ItemEntry
@@ -48,6 +73,23 @@ public static class IosDebugMenu
         public string ModName = "Vanilla";
         public bool IsModded;
         public int MaxStack = 1;
+        public int Damage;
+        public int Crit;
+        public int Defense;
+        public int Rare;
+        public int Pick;
+        public int Axe;
+        public int Hammer;
+        public int HealLife;
+        public int HealMana;
+        public bool IsWeapon;
+        public bool IsTool;
+        public bool IsArmor;
+        public bool IsAccessory;
+        public bool IsConsumable;
+        public bool IsPlaceable;
+        public bool IsMaterial;
+        public string StatsSummary = string.Empty;
         public string SearchBlob = string.Empty;
     }
 
@@ -58,6 +100,8 @@ public static class IosDebugMenu
         public string ModName = "Vanilla";
         public bool IsModded;
         public bool IsBoss;
+        public bool IsTown;
+        public int LifeMax;
         public string SearchBlob = string.Empty;
     }
 
@@ -77,47 +121,84 @@ public static class IosDebugMenu
     private static bool s_installed;
     private static bool s_visible;
     private static DebugTab s_tab = DebugTab.Items;
+
+    // Edge-tracked keys & mouse
     private static bool s_prevToggleDown;
     private static bool s_prevEscapeDown;
     private static bool s_prevEnterDown;
+    private static bool s_prevADown;
+    private static bool s_prevFDown;
+    private static bool s_prevUDown;
+    private static bool s_prevBackDown;
+    private static bool s_prevDeleteDown;
+    private static bool s_prevD1Down;
+    private static bool s_prevD2Down;
+    private static bool s_prevD3Down;
+    private static bool s_prevD4Down;
+    private static bool s_prevD5Down;
     private static bool s_prevMouseLeft;
     private static bool s_prevMouseRight;
 
-    // Window geometry (UI coordinates)
+    // Window geometry (UI coordinates, resizable)
     private static int s_winX = -1;
     private static int s_winY = -1;
+    private static int s_winW = 760;
+    private static int s_winH = 520;
     private static int s_lastDrawMx = -1;
     private static int s_lastDrawMy = -1;
-    private const int WinW = 640;
-    private const int WinH = 470;
+    private const int MinWinW = 580;
+    private const int MinWinH = 470;
     private const int TitleH = 30;
     private const int TabBarH = 30;
     private const int FooterH = 26;
     private static bool s_dragging;
+    private static bool s_resizing;
     private static int s_dragOffsetX;
     private static int s_dragOffsetY;
+    private static int s_resizeStartW;
+    private static int s_resizeStartH;
+    private static int s_resizeStartMx;
+    private static int s_resizeStartMy;
+    private static bool s_draggingScroll;
 
     // Search & list filters
     private static string s_itemSearch = string.Empty;
     private static string s_npcSearch = string.Empty;
     private static string s_buffSearch = string.Empty;
     private static bool s_searchFocused;
+    private static bool s_searchSelectAll;
+    private static bool s_itemGridView = true;
     private static SourceFilter s_itemSourceFilter = SourceFilter.All;
+    private static ItemCategory s_itemCategory = ItemCategory.All;
     private static StackPreset s_stackPreset = StackPreset.One;
-    private static bool s_npcBossOnly;
+    private static NpcFilter s_npcFilter = NpcFilter.All;
+    private static int s_npcSpawnQty = 1;
+    private static BuffFilter s_buffFilter = BuffFilter.All;
+    private static int s_buffDurationMode = 1; // 0=5m, 1=30m, 2=10h
     private static int s_itemScroll;
     private static int s_npcScroll;
     private static int s_buffScroll;
 
-    // Singleplayer cheats (forcibly cleared when Main.netMode != 0)
+    // Hover tooltip state (drawn last so it renders above all UI)
+    private static ItemEntry? s_hoverItem;
+    private static int s_hoverX;
+    private static int s_hoverY;
+
+    // Cheats & QoL toggles (unlocked in both SP and MP)
     private static bool s_godMode;
     private static bool s_infFlight;
     private static bool s_infMana;
     private static bool s_noClip;
+    private static bool s_allSenses;
+    private static bool s_infReach;
+    private static bool s_instantRespawn;
+    private static bool s_autoClearDebuffs;
+    private static bool s_noKnockback;
+    private static int s_speedMult = 1; // 1, 2, 3, 5
     private static bool s_freezeTime;
     private static double s_frozenTime;
     private static bool s_frozenDayTime = true;
-    private static int s_speedMult = 1; // 1, 2, 3
+    private static int s_timeSpeedMult = 1; // 1, 5, 20, 60
     private static bool s_pendingCursorTeleport;
 
     // Status toast
@@ -185,6 +266,9 @@ public static class IosDebugMenu
     private static FieldInfo? s_mainTimeField;
     private static FieldInfo? s_mainDayTimeField;
     private static FieldInfo? s_mainRainingField;
+    private static FieldInfo? s_mainBloodMoonField;
+    private static FieldInfo? s_mainEclipseField;
+    private static FieldInfo? s_mainSlimeRainField;
     private static FieldInfo? s_mainNpcArrayField;
     private static FieldInfo? s_mainProjArrayField;
     private static FieldInfo? s_mainItemArrayField;
@@ -203,8 +287,11 @@ public static class IosDebugMenu
     private static MethodInfo? s_mainGetInputTextMethod;
     private static MethodInfo? s_mainHandleImeMethod;
     private static MethodInfo? s_mainLoadItemMethod;
+    private static MethodInfo? s_mainLoadBuffMethod;
     private static MethodInfo? s_mainStartRainMethod;
     private static MethodInfo? s_mainStopRainMethod;
+    private static MethodInfo? s_mainStartSlimeRainMethod;
+    private static MethodInfo? s_mainStopSlimeRainMethod;
 
     // PlayerInput / MouseState
     private static FieldInfo? s_piMouseInfoField;
@@ -226,11 +313,14 @@ public static class IosDebugMenu
     // Type-matched Assets / Textures / Fonts
     private static FieldInfo? s_magicPixelField;
     private static FieldInfo? s_itemTexArrayField;
+    private static FieldInfo? s_buffTexArrayField;
     private static FieldInfo? s_mouseTextFontField;
     private static PropertyInfo? s_texAssetValueProp;
     private static PropertyInfo? s_texAssetIsLoadedProp;
     private static PropertyInfo? s_itemAssetValueProp;
     private static PropertyInfo? s_itemAssetIsLoadedProp;
+    private static PropertyInfo? s_buffAssetValueProp;
+    private static PropertyInfo? s_buffAssetIsLoadedProp;
     private static PropertyInfo? s_fontAssetValueProp;
     private static PropertyInfo? s_fontAssetIsLoadedProp;
     private static MethodInfo? s_drawAnimGetFrameMethod;
@@ -247,10 +337,27 @@ public static class IosDebugMenu
     private static object? s_keyEscape;
     private static object? s_keyEnter;
     private static object? s_keyShiftLeft;
+    private static object? s_keyShiftRight;
+    private static object? s_keyCtrlLeft;
+    private static object? s_keyCtrlRight;
+    private static object? s_keyCmdLeft;
+    private static object? s_keyCmdRight;
+    private static object? s_keyA;
+    private static object? s_keyF;
+    private static object? s_keyU;
+    private static object? s_keyBack;
+    private static object? s_keyDelete;
+    private static object? s_keyD1;
+    private static object? s_keyD2;
+    private static object? s_keyD3;
+    private static object? s_keyD4;
+    private static object? s_keyD5;
 
     // Player members
     private static FieldInfo? s_plMouseInterfaceField;
     private static FieldInfo? s_plInventoryField;
+    private static FieldInfo? s_plSelectedItemField;
+    private static PropertyInfo? s_plHeldItemProp;
     private static PropertyInfo? s_plCenterProp;
     private static FieldInfo? s_plPositionField;
     private static FieldInfo? s_plVelocityField;
@@ -280,6 +387,18 @@ public static class IosDebugMenu
     private static FieldInfo? s_plCtrlRightField;
     private static FieldInfo? s_plSpawnXField;
     private static FieldInfo? s_plSpawnYField;
+    private static FieldInfo? s_plDeadField;
+    private static FieldInfo? s_plRespawnTimerField;
+    private static FieldInfo? s_plLastDeathPosField;
+    private static FieldInfo? s_plShowLastDeathField;
+    private static FieldInfo? s_plNightVisionField;
+    private static FieldInfo? s_plFindTreasureField;
+    private static FieldInfo? s_plDetectCreatureField;
+    private static FieldInfo? s_plDangerSenseField;
+    private static FieldInfo? s_plBiomeSightField;
+    private static FieldInfo? s_plNoKnockbackField;
+    private static FieldInfo? s_plTileRangeXField;
+    private static FieldInfo? s_plTileRangeYField;
     private static MethodInfo? s_plDelBuffMethod;
     private static MethodInfo? s_plAddBuffMethod;
     private static MethodInfo? s_plTeleportMethod;
@@ -291,8 +410,28 @@ public static class IosDebugMenu
     private static FieldInfo? s_itemStackField;
     private static FieldInfo? s_itemMaxStackField;
     private static FieldInfo? s_itemPrefixField;
+    private static FieldInfo? s_itemDamageField;
+    private static FieldInfo? s_itemCritField;
+    private static FieldInfo? s_itemDefenseField;
+    private static FieldInfo? s_itemRareField;
+    private static FieldInfo? s_itemPickField;
+    private static FieldInfo? s_itemAxeField;
+    private static FieldInfo? s_itemHammerField;
+    private static FieldInfo? s_itemHealLifeField;
+    private static FieldInfo? s_itemHealManaField;
+    private static FieldInfo? s_itemAccessoryField;
+    private static FieldInfo? s_itemConsumableField;
+    private static FieldInfo? s_itemMaterialField;
+    private static FieldInfo? s_itemVanityField;
+    private static FieldInfo? s_itemAmmoField;
+    private static FieldInfo? s_itemCreateTileField;
+    private static FieldInfo? s_itemCreateWallField;
+    private static FieldInfo? s_itemHeadSlotField;
+    private static FieldInfo? s_itemBodySlotField;
+    private static FieldInfo? s_itemLegSlotField;
     private static PropertyInfo? s_itemIsAirProp;
     private static MethodInfo? s_itemSetDefaultsMethod;
+    private static MethodInfo? s_itemPrefixMethod;
     private static MethodInfo? s_itemTurnToAirMethod;
     private static FieldInfo? s_entityActiveField;
 
@@ -300,6 +439,7 @@ public static class IosDebugMenu
     private static FieldInfo? s_npcFriendlyField;
     private static FieldInfo? s_npcTownField;
     private static FieldInfo? s_npcLifeField;
+    private static FieldInfo? s_npcLifeMaxField;
     private static FieldInfo? s_npcBossField;
     private static MethodInfo? s_npcStrikeKillMethod;
     private static MethodInfo? s_npcNewNpcMethod;
@@ -359,24 +499,29 @@ public static class IosDebugMenu
     private static uint Rgba(byte r, byte g, byte b, byte a = 255)
         => ((uint)a << 24) | ((uint)b << 16) | ((uint)g << 8) | r;
 
-    private static readonly uint ColWindowBg = Rgba(20, 22, 28, 232);
-    private static readonly uint ColTitleBg = Rgba(31, 36, 48, 248);
-    private static readonly uint ColHeaderBg = Rgba(26, 30, 40, 240);
+    private static readonly uint ColWindowBg = Rgba(18, 20, 26, 236);
+    private static readonly uint ColTitleBg = Rgba(28, 33, 44, 250);
+    private static readonly uint ColHeaderBg = Rgba(24, 28, 38, 244);
     private static readonly uint ColBorder = Rgba(58, 66, 84, 240);
     private static readonly uint ColAccent = Rgba(59, 130, 246, 255);
     private static readonly uint ColAccentDim = Rgba(42, 86, 160, 235);
-    private static readonly uint ColBtn = Rgba(40, 46, 60, 230);
-    private static readonly uint ColBtnHover = Rgba(55, 65, 86, 245);
-    private static readonly uint ColRowEven = Rgba(25, 28, 36, 190);
-    private static readonly uint ColRowOdd = Rgba(30, 34, 44, 190);
-    private static readonly uint ColInputBg = Rgba(14, 16, 22, 245);
+    private static readonly uint ColSelectBg = Rgba(59, 130, 246, 130);
+    private static readonly uint ColBtn = Rgba(38, 44, 58, 235);
+    private static readonly uint ColBtnHover = Rgba(54, 64, 86, 248);
+    private static readonly uint ColTileBg = Rgba(28, 32, 42, 225);
+    private static readonly uint ColTileHover = Rgba(48, 60, 84, 248);
+    private static readonly uint ColRowEven = Rgba(25, 28, 36, 195);
+    private static readonly uint ColRowOdd = Rgba(30, 34, 44, 195);
+    private static readonly uint ColInputBg = Rgba(13, 15, 20, 248);
+    private static readonly uint ColTooltipBg = Rgba(14, 16, 23, 248);
     private static readonly uint ColText = Rgba(235, 240, 248, 255);
     private static readonly uint ColMuted = Rgba(156, 163, 175, 255);
     private static readonly uint ColDanger = Rgba(195, 58, 58, 235);
     private static readonly uint ColDangerHover = Rgba(220, 72, 72, 250);
-    private static readonly uint ColMpBadge = Rgba(217, 119, 6, 245);
-    private static readonly uint ColSpBadge = Rgba(16, 185, 129, 240);
+    private static readonly uint ColMpBadge = Rgba(59, 130, 246, 235);
+    private static readonly uint ColSpBadge = Rgba(16, 185, 129, 235);
     private static readonly uint ColActiveGreen = Rgba(34, 139, 94, 240);
+    private static readonly uint ColModBar = Rgba(139, 92, 246, 220);
 
     // =========================================================================
     // Public Installation Entry Point
@@ -432,7 +577,7 @@ public static class IosDebugMenu
                 }
             }));
 
-            // 2. ILHook on PlayerLoader.PostUpdateRunSpeeds(Player) for Singleplayer Move Speed Boost
+            // 2. ILHook on PlayerLoader.PostUpdateRunSpeeds(Player) for Move Speed Boost
             MethodInfo? postUpdateRunSpeeds = playerLoaderType?.GetMethod(
                 "PostUpdateRunSpeeds",
                 BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static
@@ -475,7 +620,7 @@ public static class IosDebugMenu
                 })));
             }
 
-            // 4. Hook SystemLoader.PostUpdateEverything() to poll F10/Escape, enforce MP lockout, and apply SP cheats
+            // 4. Hook SystemLoader.PostUpdateEverything() to poll F10/shortcuts and apply active cheats
             MethodInfo? postUpdateEverything = sysLoaderType?.GetMethod(
                 "PostUpdateEverything",
                 BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
@@ -514,7 +659,7 @@ public static class IosDebugMenu
             }
 
             s_installed = true;
-            log("[DebugMenu] Installed In-Game Debug Menu (press F10 in-world; SP=Full, MP=Items Only).");
+            log("[DebugMenu] Installed In-Game Debug Menu (press F10 in-world; full SP & MP access).");
         }
         catch (Exception ex)
         {
@@ -542,6 +687,18 @@ public static class IosDebugMenu
             })
             .OrderBy(m => m.GetParameters().Length)
             .FirstOrDefault();
+    }
+
+    private static object? TryParseEnum(Type enumType, string name)
+    {
+        try
+        {
+            return Enum.Parse(enumType, name, ignoreCase: false);
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static bool ResolveHandles(Assembly tml, Action<string> log)
@@ -599,6 +756,9 @@ public static class IosDebugMenu
         s_mainTimeField = s_mainType.GetField("time", BF);
         s_mainDayTimeField = s_mainType.GetField("dayTime", BF);
         s_mainRainingField = s_mainType.GetField("raining", BF);
+        s_mainBloodMoonField = s_mainType.GetField("bloodMoon", BF);
+        s_mainEclipseField = s_mainType.GetField("eclipse", BF);
+        s_mainSlimeRainField = s_mainType.GetField("slimeRain", BF);
         s_mainNpcArrayField = s_mainType.GetField("npc", BF);
         s_mainProjArrayField = s_mainType.GetField("projectile", BF);
         s_mainItemArrayField = s_mainType.GetField("item", BF);
@@ -617,8 +777,11 @@ public static class IosDebugMenu
         s_mainGetInputTextMethod = FindMethodByPrefix(s_mainType, "GetInputText", BF, typeof(string));
         s_mainHandleImeMethod = s_mainType.GetMethod("HandleIME", BFI, null, Type.EmptyTypes, null);
         s_mainLoadItemMethod = s_mainType.GetMethod("LoadItem", BFI, null, new[] { typeof(int) }, null);
+        s_mainLoadBuffMethod = s_mainType.GetMethod("LoadBuff", BFI, null, new[] { typeof(int) }, null);
         s_mainStartRainMethod = s_mainType.GetMethod("StartRain", BF, null, Type.EmptyTypes, null);
         s_mainStopRainMethod = s_mainType.GetMethod("StopRain", BF, null, Type.EmptyTypes, null);
+        s_mainStartSlimeRainMethod = FindMethodByPrefix(s_mainType, "StartSlimeRain", BF);
+        s_mainStopSlimeRainMethod = FindMethodByPrefix(s_mainType, "StopSlimeRain", BF);
 
         if (s_mainKeyStateField == null) return false;
 
@@ -638,10 +801,25 @@ public static class IosDebugMenu
         }
 
         s_kbIsKeyDownMethod = s_mainKeyStateField.FieldType.GetMethod("IsKeyDown", BFI, null, new[] { keysType }, null);
-        s_keyToggle = Enum.Parse(keysType, "F10");
-        s_keyEscape = Enum.Parse(keysType, "Escape");
-        s_keyEnter = Enum.Parse(keysType, "Enter");
-        s_keyShiftLeft = Enum.Parse(keysType, "LeftShift");
+        s_keyToggle = TryParseEnum(keysType, "F10");
+        s_keyEscape = TryParseEnum(keysType, "Escape");
+        s_keyEnter = TryParseEnum(keysType, "Enter");
+        s_keyShiftLeft = TryParseEnum(keysType, "LeftShift");
+        s_keyShiftRight = TryParseEnum(keysType, "RightShift");
+        s_keyCtrlLeft = TryParseEnum(keysType, "LeftControl");
+        s_keyCtrlRight = TryParseEnum(keysType, "RightControl");
+        s_keyCmdLeft = TryParseEnum(keysType, "LeftWindows");
+        s_keyCmdRight = TryParseEnum(keysType, "RightWindows");
+        s_keyA = TryParseEnum(keysType, "A");
+        s_keyF = TryParseEnum(keysType, "F");
+        s_keyU = TryParseEnum(keysType, "U");
+        s_keyBack = TryParseEnum(keysType, "Back");
+        s_keyDelete = TryParseEnum(keysType, "Delete");
+        s_keyD1 = TryParseEnum(keysType, "D1");
+        s_keyD2 = TryParseEnum(keysType, "D2");
+        s_keyD3 = TryParseEnum(keysType, "D3");
+        s_keyD4 = TryParseEnum(keysType, "D4");
+        s_keyD5 = TryParseEnum(keysType, "D5");
 
         s_vec2XField = vec2Type.GetField("X", BFI);
         s_vec2YField = vec2Type.GetField("Y", BFI);
@@ -681,6 +859,7 @@ public static class IosDebugMenu
         // Type-matched Assets (Asset<Texture2D> vs Asset<DynamicSpriteFont>)
         s_magicPixelField = texAssetsType.GetField("MagicPixel", BF);
         s_itemTexArrayField = texAssetsType.GetField("Item", BF);
+        s_buffTexArrayField = texAssetsType.GetField("Buff", BF);
         s_mouseTextFontField = fontAssetsType.GetField("MouseText", BF);
         if (s_magicPixelField == null || s_mouseTextFontField == null) return false;
 
@@ -690,6 +869,10 @@ public static class IosDebugMenu
         Type? itemAssetElemType = s_itemTexArrayField?.FieldType.GetElementType();
         s_itemAssetValueProp = itemAssetElemType?.GetProperty("Value", BFI) ?? s_texAssetValueProp;
         s_itemAssetIsLoadedProp = itemAssetElemType?.GetProperty("IsLoaded", BFI) ?? s_texAssetIsLoadedProp;
+
+        Type? buffAssetElemType = s_buffTexArrayField?.FieldType.GetElementType();
+        s_buffAssetValueProp = buffAssetElemType?.GetProperty("Value", BFI) ?? s_texAssetValueProp;
+        s_buffAssetIsLoadedProp = buffAssetElemType?.GetProperty("IsLoaded", BFI) ?? s_texAssetIsLoadedProp;
 
         s_fontAssetValueProp = s_mouseTextFontField.FieldType.GetProperty("Value", BFI);
         s_fontAssetIsLoadedProp = s_mouseTextFontField.FieldType.GetProperty("IsLoaded", BFI);
@@ -706,6 +889,8 @@ public static class IosDebugMenu
         // Player members
         s_plMouseInterfaceField = s_playerType.GetField("mouseInterface", BFI);
         s_plInventoryField = s_playerType.GetField("inventory", BFI);
+        s_plSelectedItemField = s_playerType.GetField("selectedItem", BFI);
+        s_plHeldItemProp = s_playerType.GetProperty("HeldItem", BFI);
         s_plCenterProp = s_playerType.GetProperty("Center", BFI);
         s_plPositionField = s_playerType.GetField("position", BFI);
         s_plVelocityField = s_playerType.GetField("velocity", BFI);
@@ -735,6 +920,18 @@ public static class IosDebugMenu
         s_plCtrlRightField = s_playerType.GetField("controlRight", BFI);
         s_plSpawnXField = s_playerType.GetField("SpawnX", BFI);
         s_plSpawnYField = s_playerType.GetField("SpawnY", BFI);
+        s_plDeadField = s_playerType.GetField("dead", BFI);
+        s_plRespawnTimerField = s_playerType.GetField("respawnTimer", BFI);
+        s_plLastDeathPosField = s_playerType.GetField("lastDeathPostion", BFI) ?? s_playerType.GetField("lastDeathPosition", BFI);
+        s_plShowLastDeathField = s_playerType.GetField("showLastDeath", BFI);
+        s_plNightVisionField = s_playerType.GetField("nightVision", BFI);
+        s_plFindTreasureField = s_playerType.GetField("findTreasure", BFI);
+        s_plDetectCreatureField = s_playerType.GetField("detectCreature", BFI);
+        s_plDangerSenseField = s_playerType.GetField("dangerSense", BFI);
+        s_plBiomeSightField = s_playerType.GetField("biomeSight", BFI);
+        s_plNoKnockbackField = s_playerType.GetField("noKnockback", BFI);
+        s_plTileRangeXField = s_playerType.GetField("tileRangeX", BF);
+        s_plTileRangeYField = s_playerType.GetField("tileRangeY", BF);
         s_plDelBuffMethod = s_playerType.GetMethod("DelBuff", BFI, null, new[] { typeof(int) }, null);
         s_plAddBuffMethod = FindMethodByPrefix(s_playerType, "AddBuff", BFI, typeof(int), typeof(int));
         s_plTeleportMethod = FindMethodByPrefix(s_playerType, "Teleport", BFI, vec2Type);
@@ -743,13 +940,33 @@ public static class IosDebugMenu
             ?? s_playerType.GetMethod("GetSource_FromThis", BFI | BindingFlags.FlattenHierarchy, null, new[] { typeof(string) }, null);
         s_entityNaturalSourceMethod = s_entityType?.GetMethod("GetSource_NaturalSpawn", BF, null, Type.EmptyTypes, null);
 
-        // Item / NPC / Proj / Loaders (using prefix-parameter matching so optional-parameter variants resolve cleanly)
+        // Item / NPC / Proj / Loaders
         s_itemTypeField = s_itemType.GetField("type", BFI);
         s_itemStackField = s_itemType.GetField("stack", BFI);
         s_itemMaxStackField = s_itemType.GetField("maxStack", BFI);
         s_itemPrefixField = s_itemType.GetField("prefix", BFI);
+        s_itemDamageField = s_itemType.GetField("damage", BFI);
+        s_itemCritField = s_itemType.GetField("crit", BFI);
+        s_itemDefenseField = s_itemType.GetField("defense", BFI);
+        s_itemRareField = s_itemType.GetField("rare", BFI);
+        s_itemPickField = s_itemType.GetField("pick", BFI);
+        s_itemAxeField = s_itemType.GetField("axe", BFI);
+        s_itemHammerField = s_itemType.GetField("hammer", BFI);
+        s_itemHealLifeField = s_itemType.GetField("healLife", BFI);
+        s_itemHealManaField = s_itemType.GetField("healMana", BFI);
+        s_itemAccessoryField = s_itemType.GetField("accessory", BFI);
+        s_itemConsumableField = s_itemType.GetField("consumable", BFI);
+        s_itemMaterialField = s_itemType.GetField("material", BFI);
+        s_itemVanityField = s_itemType.GetField("vanity", BFI);
+        s_itemAmmoField = s_itemType.GetField("ammo", BFI);
+        s_itemCreateTileField = s_itemType.GetField("createTile", BFI);
+        s_itemCreateWallField = s_itemType.GetField("createWall", BFI);
+        s_itemHeadSlotField = s_itemType.GetField("headSlot", BFI);
+        s_itemBodySlotField = s_itemType.GetField("bodySlot", BFI);
+        s_itemLegSlotField = s_itemType.GetField("legSlot", BFI);
         s_itemIsAirProp = s_itemType.GetProperty("IsAir", BFI);
         s_itemSetDefaultsMethod = FindMethodByPrefix(s_itemType, "SetDefaults", BFI, typeof(int));
+        s_itemPrefixMethod = FindMethodByPrefix(s_itemType, "Prefix", BFI, typeof(int));
         s_itemTurnToAirMethod = FindMethodByPrefix(s_itemType, "TurnToAir", BFI);
         s_entityActiveField = s_itemType.GetField("active", BFI | BindingFlags.FlattenHierarchy)
             ?? s_entityType?.GetField("active", BFI);
@@ -760,6 +977,7 @@ public static class IosDebugMenu
             s_npcFriendlyField = s_npcType.GetField("friendly", BFI);
             s_npcTownField = s_npcType.GetField("townNPC", BFI);
             s_npcLifeField = s_npcType.GetField("life", BFI);
+            s_npcLifeMaxField = s_npcType.GetField("lifeMax", BFI);
             s_npcBossField = s_npcType.GetField("boss", BFI);
             s_npcStrikeKillMethod = s_npcType.GetMethod("StrikeInstantKill", BFI, null, Type.EmptyTypes, null);
             s_npcNewNpcMethod = s_npcType.GetMethods(BF)
@@ -1050,7 +1268,7 @@ public static class IosDebugMenu
     }
 
     // =========================================================================
-    // Hotkeys, Multiplayer Lockout & Singleplayer Tick
+    // Hotkeys, Shortcuts & Active Cheat Tick
     // =========================================================================
     private static bool IsMultiplayer()
     {
@@ -1070,13 +1288,22 @@ public static class IosDebugMenu
         return (bool)(s_kbIsKeyDownMethod.Invoke(ks, new[] { key }) ?? false);
     }
 
+    private static bool IsCtrlOrCmdDown()
+        => IsKeyDown(s_keyCtrlLeft) || IsKeyDown(s_keyCtrlRight) || IsKeyDown(s_keyCmdLeft) || IsKeyDown(s_keyCmdRight);
+
+    private static bool IsShiftDown()
+        => IsKeyDown(s_keyShiftLeft) || IsKeyDown(s_keyShiftRight);
+
     private static void PollHotkeys()
     {
         if (IsGameMenu())
         {
             s_visible = false;
             s_searchFocused = false;
+            s_searchSelectAll = false;
             s_dragging = false;
+            s_resizing = false;
+            s_draggingScroll = false;
             s_pendingCursorTeleport = false;
             s_lastDrawMx = -1;
             s_lastDrawMy = -1;
@@ -1097,11 +1324,10 @@ public static class IosDebugMenu
             if (!s_visible)
             {
                 s_searchFocused = false;
+                s_searchSelectAll = false;
                 s_dragging = false;
-            }
-            else if (IsMultiplayer())
-            {
-                s_tab = DebugTab.Items;
+                s_resizing = false;
+                s_draggingScroll = false;
             }
         }
 
@@ -1117,35 +1343,70 @@ public static class IosDebugMenu
                 if (s_searchFocused)
                 {
                     s_searchFocused = false;
+                    s_searchSelectAll = false;
                 }
                 else
                 {
                     s_visible = false;
                     s_dragging = false;
+                    s_resizing = false;
+                    s_draggingScroll = false;
                 }
             }
+        }
+
+        // Ctrl+1..5 tab switch & Ctrl+F focus search while menu is open
+        if (s_visible && IsCtrlOrCmdDown())
+        {
+            bool d1 = IsKeyDown(s_keyD1);
+            bool d2 = IsKeyDown(s_keyD2);
+            bool d3 = IsKeyDown(s_keyD3);
+            bool d4 = IsKeyDown(s_keyD4);
+            bool d5 = IsKeyDown(s_keyD5);
+            bool f = IsKeyDown(s_keyF);
+
+            if (d1 && !s_prevD1Down) SwitchTab(DebugTab.Items);
+            else if (d2 && !s_prevD2Down) SwitchTab(DebugTab.Player);
+            else if (d3 && !s_prevD3Down) SwitchTab(DebugTab.World);
+            else if (d4 && !s_prevD4Down) SwitchTab(DebugTab.Npcs);
+            else if (d5 && !s_prevD5Down) SwitchTab(DebugTab.Buffs);
+            else if (f && !s_prevFDown)
+            {
+                if (s_tab != DebugTab.Items && s_tab != DebugTab.Npcs && s_tab != DebugTab.Buffs)
+                {
+                    s_tab = DebugTab.Items;
+                }
+                s_searchFocused = true;
+                s_searchSelectAll = GetActiveSearchText().Length > 0;
+            }
+
+            s_prevD1Down = d1;
+            s_prevD2Down = d2;
+            s_prevD3Down = d3;
+            s_prevD4Down = d4;
+            s_prevD5Down = d5;
+            s_prevFDown = f;
+        }
+        else
+        {
+            s_prevD1Down = false;
+            s_prevD2Down = false;
+            s_prevD3Down = false;
+            s_prevD4Down = false;
+            s_prevD5Down = false;
+            s_prevFDown = false;
         }
 
         s_prevToggleDown = toggleDown;
         s_prevEscapeDown = escapeDown;
     }
 
-    private static void EnforceMultiplayerLockout()
+    private static void SwitchTab(DebugTab tab)
     {
-        if (!IsMultiplayer()) return;
-
-        // Strictly Item Spawner only in Multiplayer; reset every SP cheat state.
-        if (s_tab != DebugTab.Items)
-        {
-            s_tab = DebugTab.Items;
-        }
-        s_godMode = false;
-        s_infFlight = false;
-        s_infMana = false;
-        s_noClip = false;
-        s_freezeTime = false;
-        s_speedMult = 1;
-        s_pendingCursorTeleport = false;
+        s_tab = tab;
+        s_searchFocused = false;
+        s_searchSelectAll = false;
+        s_draggingScroll = false;
     }
 
     private static void PreUpdateInputBlock()
@@ -1157,15 +1418,20 @@ public static class IosDebugMenu
             object? player = s_mainLocalPlayerProp?.GetValue(null);
             if (player == null) return;
 
-            // Apply God Mode before Player.Update() checks damage collisions
-            if (!IsMultiplayer() && s_godMode)
+            if (s_godMode)
             {
                 s_plImmuneField?.SetValue(player, true);
                 s_plImmuneTimeField?.SetValue(player, 10);
                 s_plNoFallDmgField?.SetValue(player, true);
             }
 
-            if (!IsMultiplayer() && s_pendingCursorTeleport)
+            if (s_infReach)
+            {
+                s_plTileRangeXField?.SetValue(null, 50);
+                s_plTileRangeYField?.SetValue(null, 50);
+            }
+
+            if (s_pendingCursorTeleport)
             {
                 s_plMouseInterfaceField?.SetValue(player, true);
             }
@@ -1173,8 +1439,8 @@ public static class IosDebugMenu
             if (!s_visible) return;
 
             (int mx, int my) = GetPreUpdateUiMouse();
-            bool inside = s_winX >= 0 && mx >= s_winX && mx <= s_winX + WinW && my >= s_winY && my <= s_winY + WinH;
-            if (inside || s_dragging || s_searchFocused)
+            bool inside = s_winX >= 0 && mx >= s_winX && mx <= s_winX + s_winW && my >= s_winY && my <= s_winY + s_winH;
+            if (inside || s_dragging || s_resizing || s_draggingScroll || s_searchFocused)
             {
                 s_plMouseInterfaceField?.SetValue(player, true);
                 s_piLockScrollMethod?.Invoke(null, new object?[] { "IosDebugMenu" });
@@ -1196,11 +1462,16 @@ public static class IosDebugMenu
     {
         try
         {
-            if (IsMultiplayer() || s_speedMult <= 1 || playerObj == null || IsGameMenu()) return;
+            if (s_speedMult <= 1 || playerObj == null || IsGameMenu()) return;
             object? localPlayer = s_mainLocalPlayerProp?.GetValue(null);
             if (!ReferenceEquals(playerObj, localPlayer)) return;
 
-            float factor = s_speedMult == 2 ? 1.75f : 2.5f;
+            float factor = s_speedMult switch
+            {
+                2 => 1.75f,
+                3 => 2.50f,
+                _ => 3.75f,
+            };
 
             if (s_plMaxRunSpeedField != null)
             {
@@ -1234,11 +1505,10 @@ public static class IosDebugMenu
         try
         {
             PollHotkeys();
-            EnforceMultiplayerLockout();
 
-            if (!IsMultiplayer() && !IsGameMenu())
+            if (!IsGameMenu())
             {
-                ApplySingleplayerCheats();
+                ApplyActiveCheats();
             }
         }
         catch (Exception ex)
@@ -1247,10 +1517,8 @@ public static class IosDebugMenu
         }
     }
 
-    private static void ApplySingleplayerCheats()
+    private static void ApplyActiveCheats()
     {
-        if (IsMultiplayer()) return;
-
         object? player = s_mainLocalPlayerProp?.GetValue(null);
         if (player == null) return;
 
@@ -1286,6 +1554,31 @@ public static class IosDebugMenu
             s_plStatManaField.SetValue(player, s_plStatManaMax2Field.GetValue(player));
         }
 
+        if (s_allSenses)
+        {
+            s_plNightVisionField?.SetValue(player, true);
+            s_plFindTreasureField?.SetValue(player, true);
+            s_plDetectCreatureField?.SetValue(player, true);
+            s_plDangerSenseField?.SetValue(player, true);
+            s_plBiomeSightField?.SetValue(player, true);
+        }
+
+        if (s_noKnockback)
+        {
+            s_plNoKnockbackField?.SetValue(player, true);
+        }
+
+        if (s_instantRespawn && (bool)(s_plDeadField?.GetValue(player) ?? false))
+        {
+            int timer = (int)(s_plRespawnTimerField?.GetValue(player) ?? 0);
+            if (timer > 1) s_plRespawnTimerField?.SetValue(player, 1);
+        }
+
+        if (s_autoClearDebuffs)
+        {
+            ClearPlayerDebuffsSilent(player);
+        }
+
         if (s_noClip && s_plPositionField != null && s_plVelocityField != null && s_vec2XField != null && s_vec2YField != null)
         {
             object? pos = s_plPositionField.GetValue(player);
@@ -1293,7 +1586,7 @@ public static class IosDebugMenu
             {
                 float px = Convert.ToSingle(s_vec2XField.GetValue(pos));
                 float py = Convert.ToSingle(s_vec2YField.GetValue(pos));
-                float speed = IsKeyDown(s_keyShiftLeft) ? 26f : 12f;
+                float speed = IsShiftDown() ? 28f : 12f;
 
                 if ((bool)(s_plCtrlUpField?.GetValue(player) ?? false)) py -= speed;
                 if ((bool)(s_plCtrlDownField?.GetValue(player) ?? false)) py += speed;
@@ -1319,6 +1612,20 @@ public static class IosDebugMenu
             s_mainTimeField?.SetValue(null, s_frozenTime);
             s_mainDayTimeField?.SetValue(null, s_frozenDayTime);
         }
+        else if (s_timeSpeedMult > 1 && s_mainTimeField != null && s_mainDayTimeField != null)
+        {
+            double t = Convert.ToDouble(s_mainTimeField.GetValue(null) ?? 0.0);
+            bool day = (bool)(s_mainDayTimeField.GetValue(null) ?? true);
+            t += (s_timeSpeedMult - 1);
+            double limit = day ? 54000.0 : 32400.0;
+            if (t >= limit)
+            {
+                t -= limit;
+                day = !day;
+            }
+            s_mainDayTimeField.SetValue(null, day);
+            s_mainTimeField.SetValue(null, t);
+        }
     }
 
     // =========================================================================
@@ -1330,14 +1637,10 @@ public static class IosDebugMenu
 
         try
         {
-            // When Singleplayer Autopause freezes DoUpdateInWorld, poll hotkeys here so F10/Esc always respond.
             if (IsGamePaused())
             {
                 PollHotkeys();
             }
-
-            EnforceMultiplayerLockout();
-            bool mp = IsMultiplayer();
 
             bool leftDown = (bool)(s_mainMouseLeftField?.GetValue(null) ?? false);
             bool rightDown = (bool)(s_mainMouseRightField?.GetValue(null) ?? false);
@@ -1346,10 +1649,17 @@ public static class IosDebugMenu
             s_prevMouseLeft = leftDown;
             s_prevMouseRight = rightDown;
 
-            if (!mp && s_pendingCursorTeleport)
+            if (!leftDown)
+            {
+                s_dragging = false;
+                s_resizing = false;
+                s_draggingScroll = false;
+            }
+
+            if (s_pendingCursorTeleport)
             {
                 int sw = (int)(s_mainScreenWField?.GetValue(null) ?? 1280);
-                int bannerW = 460;
+                int bannerW = 470;
                 int bx = Math.Max(8, (sw - bannerW) / 2);
                 int by = 18;
                 DrawFilledRect(spriteBatch, bx, by, bannerW, 28, ColTitleBg);
@@ -1367,27 +1677,46 @@ public static class IosDebugMenu
 
             if (!s_visible) return;
 
+            s_hoverItem = null;
+
             int screenW = (int)(s_mainScreenWField?.GetValue(null) ?? 1280);
             int screenH = (int)(s_mainScreenHField?.GetValue(null) ?? 800);
             if (s_winX < 0 || s_winY < 0)
             {
-                s_winX = Math.Max(16, (screenW - WinW) / 2);
-                s_winY = Math.Max(16, (screenH - WinH) / 2);
+                s_winW = Math.Clamp(s_winW, MinWinW, Math.Max(MinWinW, screenW - 24));
+                s_winH = Math.Clamp(s_winH, MinWinH, Math.Max(MinWinH, screenH - 24));
+                s_winX = Math.Max(8, (screenW - s_winW) / 2);
+                s_winY = Math.Max(8, (screenH - s_winH) / 2);
             }
 
             (int mx, int my) = GetUiMouseInDraw();
 
+            // Resize grip (bottom-right 16x16)
+            bool inResizeGrip = mx >= s_winX + s_winW - 18 && mx <= s_winX + s_winW &&
+                                my >= s_winY + s_winH - 18 && my <= s_winY + s_winH;
+            if (justLeft && inResizeGrip)
+            {
+                s_resizing = true;
+                s_resizeStartW = s_winW;
+                s_resizeStartH = s_winH;
+                s_resizeStartMx = mx;
+                s_resizeStartMy = my;
+            }
+            if (s_resizing)
+            {
+                int maxW = Math.Max(MinWinW, screenW - s_winX - 4);
+                int maxH = Math.Max(MinWinH, screenH - s_winY - 4);
+                s_winW = Math.Clamp(s_resizeStartW + (mx - s_resizeStartMx), MinWinW, maxW);
+                s_winH = Math.Clamp(s_resizeStartH + (my - s_resizeStartMy), MinWinH, maxH);
+            }
+
             // Title-bar dragging
-            bool inTitle = mx >= s_winX && mx <= s_winX + WinW - 34 && my >= s_winY && my <= s_winY + TitleH;
+            bool inTitle = !s_resizing && mx >= s_winX && mx <= s_winX + s_winW - 34 && my >= s_winY && my <= s_winY + TitleH;
             if (justLeft && inTitle)
             {
                 s_dragging = true;
                 s_dragOffsetX = mx - s_winX;
                 s_dragOffsetY = my - s_winY;
-            }
-            if (!leftDown)
-            {
-                s_dragging = false;
             }
             if (s_dragging)
             {
@@ -1395,10 +1724,12 @@ public static class IosDebugMenu
                 s_winY = my - s_dragOffsetY;
             }
 
-            s_winX = Math.Clamp(s_winX, 4, Math.Max(4, screenW - WinW - 4));
-            s_winY = Math.Clamp(s_winY, 4, Math.Max(4, screenH - WinH - 4));
+            s_winW = Math.Clamp(s_winW, MinWinW, Math.Max(MinWinW, screenW - 8));
+            s_winH = Math.Clamp(s_winH, MinWinH, Math.Max(MinWinH, screenH - 8));
+            s_winX = Math.Clamp(s_winX, 4, Math.Max(4, screenW - s_winW - 4));
+            s_winY = Math.Clamp(s_winY, 4, Math.Max(4, screenH - s_winH - 4));
 
-            bool insideWindow = mx >= s_winX && mx <= s_winX + WinW && my >= s_winY && my <= s_winY + WinH;
+            bool insideWindow = mx >= s_winX && mx <= s_winX + s_winW && my >= s_winY && my <= s_winY + s_winH;
             int scrollDelta = 0;
             if (insideWindow)
             {
@@ -1412,96 +1743,106 @@ public static class IosDebugMenu
             else if (justLeft || justRight)
             {
                 s_searchFocused = false;
+                s_searchSelectAll = false;
             }
 
-            // Update IME / Text input for active search box
+            // Update IME / Text input + Ctrl+A / Ctrl+Backspace / Delete for active search box
             UpdateSearchTextInput();
 
             // --- Draw Panel Shell ---
-            DrawFilledRect(spriteBatch, s_winX, s_winY, WinW, WinH, ColWindowBg);
-            DrawBorder(spriteBatch, s_winX, s_winY, WinW, WinH, ColBorder);
+            DrawFilledRect(spriteBatch, s_winX, s_winY, s_winW, s_winH, ColWindowBg);
+            DrawBorder(spriteBatch, s_winX, s_winY, s_winW, s_winH, ColBorder);
 
             // Title bar
-            DrawFilledRect(spriteBatch, s_winX, s_winY, WinW, TitleH, ColTitleBg);
-            DrawFilledRect(spriteBatch, s_winX, s_winY + TitleH - 1, WinW, 1, ColBorder);
+            DrawFilledRect(spriteBatch, s_winX, s_winY, s_winW, TitleH, ColTitleBg);
+            DrawFilledRect(spriteBatch, s_winX, s_winY + TitleH - 1, s_winW, 1, ColBorder);
             DrawText(spriteBatch, "tML iOS Debug Menu [F10]", s_winX + 10, s_winY + 6, ColText, 0.85f);
 
-            string modeLabel = mp ? "MP: Items Only" : "SP: Full Access";
+            bool mp = IsMultiplayer();
+            string modeLabel = mp ? "Multiplayer" : "Singleplayer";
             uint modeCol = mp ? ColMpBadge : ColSpBadge;
-            int badgeW = mp ? 124 : 132;
-            int badgeX = s_winX + WinW - 36 - badgeW - 6;
+            int badgeW = 104;
+            int badgeX = s_winX + s_winW - 36 - badgeW - 6;
             DrawFilledRect(spriteBatch, badgeX, s_winY + 5, badgeW, 20, modeCol);
             DrawTextCentered(spriteBatch, modeLabel, badgeX, s_winY + 5, badgeW, 20, ColText, 0.72f);
 
             // Close [X]
-            int closeX = s_winX + WinW - 30;
+            int closeX = s_winX + s_winW - 30;
             int closeY = s_winY + 4;
             if (DrawButton(spriteBatch, "X", closeX, closeY, 24, 22, mx, my, justLeft, ColDanger, ColDangerHover, 0.78f))
             {
                 s_visible = false;
                 s_searchFocused = false;
+                s_searchSelectAll = false;
                 s_dragging = false;
+                s_resizing = false;
                 return;
             }
 
-            // --- Tab Bar ---
+            // --- Tab Bar (All 5 Tabs Always Unlocked) ---
             int tabY = s_winY + TitleH;
-            DrawFilledRect(spriteBatch, s_winX + 1, tabY, WinW - 2, TabBarH, ColHeaderBg);
-            DrawFilledRect(spriteBatch, s_winX + 1, tabY + TabBarH - 1, WinW - 2, 1, ColBorder);
+            DrawFilledRect(spriteBatch, s_winX + 1, tabY, s_winW - 2, TabBarH, ColHeaderBg);
+            DrawFilledRect(spriteBatch, s_winX + 1, tabY + TabBarH - 1, s_winW - 2, 1, ColBorder);
 
-            if (mp)
-            {
-                DrawTabButton(spriteBatch, "Items", DebugTab.Items, s_winX + 8, tabY + 4, 84, 22, mx, my, justLeft);
-                DrawText(spriteBatch, "Other tools locked in Multiplayer", s_winX + 104, tabY + 7, ColMuted, 0.76f);
-            }
-            else
-            {
-                int tx = s_winX + 8;
-                tx += DrawTabButton(spriteBatch, "Items", DebugTab.Items, tx, tabY + 4, 78, 22, mx, my, justLeft) + 6;
-                tx += DrawTabButton(spriteBatch, "Player", DebugTab.Player, tx, tabY + 4, 78, 22, mx, my, justLeft) + 6;
-                tx += DrawTabButton(spriteBatch, "World", DebugTab.World, tx, tabY + 4, 78, 22, mx, my, justLeft) + 6;
-                tx += DrawTabButton(spriteBatch, "NPCs", DebugTab.Npcs, tx, tabY + 4, 78, 22, mx, my, justLeft) + 6;
-                DrawTabButton(spriteBatch, "Buffs", DebugTab.Buffs, tx, tabY + 4, 78, 22, mx, my, justLeft);
-            }
+            int tx = s_winX + 8;
+            tx += DrawTabButton(spriteBatch, "Items", DebugTab.Items, tx, tabY + 4, 78, 22, mx, my, justLeft) + 6;
+            tx += DrawTabButton(spriteBatch, "Player", DebugTab.Player, tx, tabY + 4, 78, 22, mx, my, justLeft) + 6;
+            tx += DrawTabButton(spriteBatch, "World", DebugTab.World, tx, tabY + 4, 78, 22, mx, my, justLeft) + 6;
+            tx += DrawTabButton(spriteBatch, "NPCs", DebugTab.Npcs, tx, tabY + 4, 78, 22, mx, my, justLeft) + 6;
+            DrawTabButton(spriteBatch, "Buffs", DebugTab.Buffs, tx, tabY + 4, 78, 22, mx, my, justLeft);
+
+            DrawTextRight(spriteBatch, "Ctrl+F: Search | Ctrl+1-5: Tabs", s_winX + s_winW - 10, tabY + 7, ColMuted, 0.68f);
 
             // --- Body Content Area ---
             int bodyX = s_winX + 10;
             int bodyY = tabY + TabBarH + 8;
-            int bodyW = WinW - 20;
-            int bodyH = WinH - TitleH - TabBarH - FooterH - 14;
+            int bodyW = s_winW - 20;
+            int bodyH = s_winH - TitleH - TabBarH - FooterH - 14;
 
             switch (s_tab)
             {
                 case DebugTab.Items:
-                    DrawItemsTab(spriteBatch, bodyX, bodyY, bodyW, bodyH, mx, my, justLeft, justRight, scrollDelta);
+                    DrawItemsTab(spriteBatch, bodyX, bodyY, bodyW, bodyH, mx, my, leftDown, justLeft, justRight, scrollDelta);
                     break;
                 case DebugTab.Player:
-                    if (!mp) DrawPlayerTab(spriteBatch, bodyX, bodyY, bodyW, bodyH, mx, my, justLeft);
+                    DrawPlayerTab(spriteBatch, bodyX, bodyY, bodyW, bodyH, mx, my, justLeft);
                     break;
                 case DebugTab.World:
-                    if (!mp) DrawWorldTab(spriteBatch, bodyX, bodyY, bodyW, bodyH, mx, my, justLeft);
+                    DrawWorldTab(spriteBatch, bodyX, bodyY, bodyW, bodyH, mx, my, justLeft);
                     break;
                 case DebugTab.Npcs:
-                    if (!mp) DrawNpcsTab(spriteBatch, bodyX, bodyY, bodyW, bodyH, mx, my, justLeft, scrollDelta);
+                    DrawNpcsTab(spriteBatch, bodyX, bodyY, bodyW, bodyH, mx, my, leftDown, justLeft, justRight, scrollDelta);
                     break;
                 case DebugTab.Buffs:
-                    if (!mp) DrawBuffsTab(spriteBatch, bodyX, bodyY, bodyW, bodyH, mx, my, justLeft, scrollDelta);
+                    DrawBuffsTab(spriteBatch, bodyX, bodyY, bodyW, bodyH, mx, my, leftDown, justLeft, justRight, scrollDelta);
                     break;
             }
 
             // --- Footer Status Bar ---
-            int footY = s_winY + WinH - FooterH;
-            DrawFilledRect(spriteBatch, s_winX + 1, footY, WinW - 2, FooterH - 1, ColTitleBg);
-            DrawFilledRect(spriteBatch, s_winX + 1, footY, WinW - 2, 1, ColBorder);
+            int footY = s_winY + s_winH - FooterH;
+            DrawFilledRect(spriteBatch, s_winX + 1, footY, s_winW - 2, FooterH - 1, ColTitleBg);
+            DrawFilledRect(spriteBatch, s_winX + 1, footY, s_winW - 2, 1, ColBorder);
 
             bool hasToast = !string.IsNullOrEmpty(s_statusText) && Environment.TickCount64 < s_statusExpireTickMs;
             string footMsg = hasToast
                 ? s_statusText
                 : (s_tab == DebugTab.Items
-                    ? "L-Click: Spawn Stack | R-Click: Spawn x1 | Wheel: Scroll"
-                    : "F10 / Esc: Close | Drag title bar to move");
+                    ? "L-Click: Spawn | Shift+L: Max | R-Click: x1 | R-Click Search: Clear"
+                    : "F10 / Esc: Close | Drag title bar to move | Drag corner to resize");
             uint footCol = hasToast ? ColSpBadge : ColMuted;
-            DrawText(spriteBatch, footMsg, s_winX + 10, footY + 5, footCol, 0.72f);
+            DrawText(spriteBatch, footMsg, s_winX + 10, footY + 5, footCol, 0.70f);
+
+            // Resize grip visual indicator (bottom-right corner)
+            uint gripCol = (inResizeGrip || s_resizing) ? ColAccent : ColBorder;
+            DrawFilledRect(spriteBatch, s_winX + s_winW - 12, s_winY + s_winH - 4, 9, 2, gripCol);
+            DrawFilledRect(spriteBatch, s_winX + s_winW - 8, s_winY + s_winH - 8, 5, 2, gripCol);
+            DrawFilledRect(spriteBatch, s_winX + s_winW - 4, s_winY + s_winH - 12, 2, 9, gripCol);
+
+            // --- Floating Item Hover Tooltip (Always On Top) ---
+            if (s_hoverItem != null)
+            {
+                DrawItemTooltip(spriteBatch, s_hoverItem, s_hoverX, s_hoverY, screenW, screenH);
+            }
         }
         catch (Exception ex)
         {
@@ -1510,7 +1851,7 @@ public static class IosDebugMenu
     }
 
     // =========================================================================
-    // Tab 1: Items (Available in Singleplayer & Multiplayer)
+    // Tab 1: Items (Tile Grid Default + List Toggle + Categories + Tooltips)
     // =========================================================================
     private static void DrawItemsTab(
         object sb,
@@ -1520,122 +1861,330 @@ public static class IosDebugMenu
         int h,
         int mx,
         int my,
+        bool leftDown,
         bool justLeft,
         bool justRight,
         int scrollDelta)
     {
         EnsureItemCatalog();
 
+        // Row 1: [Search Box] [C] [Grid/List] [Src: All/Mod/Van] [Qty: x1/x10/x100/Max]
         int barH = 26;
-        int qtyBtnW = 74;
-        int srcBtnW = 84;
+        int qtyBtnW = 78;
+        int srcBtnW = 74;
+        int viewBtnW = 58;
         int clearW = 24;
-        int searchW = w - qtyBtnW - srcBtnW - clearW - 18;
+        int searchW = Math.Max(120, w - qtyBtnW - srcBtnW - viewBtnW - clearW - 20);
 
-        DrawSearchBox(sb, x, y, searchW, barH, s_itemSearch, "Search items by name, mod, or #id...", mx, my, justLeft);
-
-        if (DrawButton(sb, "C", x + searchW + 4, y, clearW, barH, mx, my, justLeft, ColBtn, ColBtnHover, 0.74f))
+        DrawSearchBox(sb, x, y, searchW, barH, s_itemSearch, "Search items (multi-word, mod, #id)...", mx, my, justLeft, justRight, () =>
         {
             s_itemSearch = string.Empty;
             s_itemScroll = 0;
+        });
+
+        int bx = x + searchW + 4;
+        if (DrawButton(sb, "C", bx, y, clearW, barH, mx, my, justLeft, ColBtn, ColBtnHover, 0.74f))
+        {
+            s_itemSearch = string.Empty;
+            s_searchSelectAll = false;
+            s_itemScroll = 0;
         }
+        bx += clearW + 4;
+
+        if (DrawButton(sb, s_itemGridView ? "Grid" : "List", bx, y, viewBtnW, barH, mx, my, justLeft, ColBtn, ColBtnHover, 0.74f))
+        {
+            s_itemGridView = !s_itemGridView;
+            s_itemScroll = 0;
+        }
+        bx += viewBtnW + 4;
 
         string srcLabel = s_itemSourceFilter switch
         {
-            SourceFilter.Modded => "Src: Mod",
-            SourceFilter.Vanilla => "Src: Van",
-            _ => "Src: All"
+            SourceFilter.Modded => "Mod",
+            SourceFilter.Vanilla => "Van",
+            _ => "All Src"
         };
-        if (DrawButton(sb, srcLabel, x + searchW + clearW + 10, y, srcBtnW, barH, mx, my, justLeft, ColBtn, ColBtnHover, 0.74f))
+        if (DrawButton(sb, srcLabel, bx, y, srcBtnW, barH, mx, my, justLeft, ColBtn, ColBtnHover, 0.74f))
         {
             s_itemSourceFilter = (SourceFilter)(((int)s_itemSourceFilter + 1) % 3);
             s_itemScroll = 0;
         }
+        bx += srcBtnW + 4;
 
         string qtyLabel = s_stackPreset switch
         {
             StackPreset.Ten => "Qty: x10",
+            StackPreset.Hundred => "Qty: x100",
             StackPreset.Max => "Qty: Max",
             _ => "Qty: x1"
         };
-        if (DrawButton(sb, qtyLabel, x + w - qtyBtnW, y, qtyBtnW, barH, mx, my, justLeft, ColAccentDim, ColAccent, 0.74f))
+        if (DrawButton(sb, qtyLabel, bx, y, w - (bx - x), barH, mx, my, justLeft, ColAccentDim, ColAccent, 0.74f))
         {
-            s_stackPreset = (StackPreset)(((int)s_stackPreset + 1) % 3);
+            s_stackPreset = (StackPreset)(((int)s_stackPreset + 1) % 4);
+        }
+
+        // Row 2: Category filter pills + match counter
+        int catY = y + barH + 5;
+        int catH = 22;
+        ReadOnlySpan<(string label, ItemCategory cat, int pw)> cats = new[]
+        {
+            ("All", ItemCategory.All, 36),
+            ("Weapons", ItemCategory.Weapons, 68),
+            ("Tools", ItemCategory.Tools, 48),
+            ("Armor", ItemCategory.Armor, 52),
+            ("Acc", ItemCategory.Accessories, 38),
+            ("Use", ItemCategory.Consumables, 40),
+            ("Tiles", ItemCategory.Placeables, 46),
+            ("Mat", ItemCategory.Materials, 38),
+        };
+        int cx = x;
+        for (int i = 0; i < cats.Length; i++)
+        {
+            if (cx + cats[i].pw > x + w - 74) break;
+            bool active = s_itemCategory == cats[i].cat;
+            bool hover = mx >= cx && mx <= cx + cats[i].pw && my >= catY && my <= catY + catH;
+            uint bg = active ? ColAccent : (hover ? ColBtnHover : ColBtn);
+            DrawFilledRect(sb, cx, catY, cats[i].pw, catH, bg);
+            DrawBorder(sb, cx, catY, cats[i].pw, catH, active ? ColAccent : ColBorder);
+            DrawTextCentered(sb, cats[i].label, cx, catY, cats[i].pw, catH, ColText, 0.68f);
+            if (hover && justLeft)
+            {
+                s_itemCategory = cats[i].cat;
+                s_itemScroll = 0;
+            }
+            cx += cats[i].pw + 4;
         }
 
         List<ItemEntry> filtered = GetFilteredItems();
-        int listY = y + barH + 8;
-        int listH = h - barH - 8;
-        int rowH = 30;
-        int visibleRows = Math.Max(1, listH / rowH);
-        int maxScroll = Math.Max(0, filtered.Count - visibleRows);
+        DrawTextRight(sb, $"{filtered.Count:N0} items", x + w - 2, catY + 3, ColMuted, 0.68f);
 
-        if (scrollDelta != 0 && mx >= x && mx <= x + w && my >= listY && my <= listY + listH)
-        {
-            s_itemScroll += scrollDelta > 0 ? -3 : 3;
-        }
-        s_itemScroll = Math.Clamp(s_itemScroll, 0, maxScroll);
-
+        // Content Box
+        int listY = catY + catH + 6;
+        int listH = h - (listY - y);
         DrawFilledRect(sb, x, listY, w, listH, ColInputBg);
         DrawBorder(sb, x, listY, w, listH, ColBorder);
 
-        int scrollW = 8;
-        int rowW = w - scrollW - 4;
-
-        for (int i = 0; i < visibleRows; i++)
-        {
-            int idx = s_itemScroll + i;
-            if (idx >= filtered.Count) break;
-
-            ItemEntry entry = filtered[idx];
-            int ry = listY + 2 + i * rowH;
-            bool hover = mx >= x + 2 && mx <= x + 2 + rowW && my >= ry && my < ry + rowH - 1;
-            uint rowCol = hover ? ColBtnHover : (i % 2 == 0 ? ColRowEven : ColRowOdd);
-
-            DrawFilledRect(sb, x + 2, ry, rowW, rowH - 2, rowCol);
-            DrawItemIcon(sb, entry.Id, x + 6, ry + 2, 24);
-
-            string title = $"{entry.Name}  #{entry.Id}";
-            DrawText(sb, Truncate(title, 44), x + 36, ry + 5, ColText, 0.78f);
-            DrawTextRight(sb, $"[{entry.ModName}]", x + rowW - 8, ry + 6, entry.IsModded ? ColMuted : Rgba(125, 175, 255), 0.70f);
-
-            if (hover && justLeft)
-            {
-                int stack = s_stackPreset switch
-                {
-                    StackPreset.Ten => 10,
-                    StackPreset.Max => entry.MaxStack,
-                    _ => 1
-                };
-                SpawnItem(entry.Id, stack);
-            }
-            else if (hover && justRight)
-            {
-                SpawnItem(entry.Id, 1);
-            }
-        }
+        int scrollW = 10;
+        int innerW = w - scrollW - 6;
 
         if (filtered.Count == 0)
         {
             DrawTextCentered(sb, "No matching items", x, listY, w, listH, ColMuted, 0.85f);
+            return;
+        }
+
+        bool shiftDown = IsShiftDown();
+
+        if (s_itemGridView)
+        {
+            const int tileSize = 48;
+            const int tileGap = 4;
+            const int cellStep = tileSize + tileGap;
+            int cols = Math.Max(1, (innerW - 4) / cellStep);
+            int totalRows = (filtered.Count + cols - 1) / cols;
+            int visibleRows = Math.Max(1, (listH - 6) / cellStep);
+            int maxScroll = Math.Max(0, totalRows - visibleRows);
+
+            if (scrollDelta != 0 && mx >= x && mx <= x + w && my >= listY && my <= listY + listH)
+            {
+                s_itemScroll += scrollDelta > 0 ? -2 : 2;
+            }
+            s_itemScroll = Math.Clamp(s_itemScroll, 0, maxScroll);
+
+            // Center grid horizontally inside innerW
+            int gridPixelW = cols * cellStep - tileGap;
+            int startX = x + 4 + Math.Max(0, (innerW - 4 - gridPixelW) / 2);
+
+            for (int row = 0; row < visibleRows; row++)
+            {
+                int dataRow = s_itemScroll + row;
+                if (dataRow >= totalRows) break;
+
+                int ty = listY + 4 + row * cellStep;
+                if (ty + tileSize > listY + listH - 2) break;
+
+                for (int col = 0; col < cols; col++)
+                {
+                    int idx = dataRow * cols + col;
+                    if (idx >= filtered.Count) break;
+
+                    ItemEntry entry = filtered[idx];
+                    int tx = startX + col * cellStep;
+                    bool hover = mx >= tx && mx <= tx + tileSize && my >= ty && my <= ty + tileSize;
+
+                    DrawFilledRect(sb, tx, ty, tileSize, tileSize, hover ? ColTileHover : ColTileBg);
+                    DrawBorder(sb, tx, ty, tileSize, tileSize, hover ? ColAccent : ColBorder);
+
+                    // Subtle bottom indicator for modded items
+                    if (entry.IsModded)
+                    {
+                        DrawFilledRect(sb, tx + 2, ty + tileSize - 3, tileSize - 4, 2, ColModBar);
+                    }
+
+                    DrawItemIcon(sb, entry.Id, tx + 7, ty + 6, 34);
+
+                    if (hover)
+                    {
+                        s_hoverItem = entry;
+                        s_hoverX = mx;
+                        s_hoverY = my;
+
+                        if (justLeft)
+                        {
+                            int stack = shiftDown ? entry.MaxStack : GetSelectedStack(entry.MaxStack);
+                            SpawnItem(entry.Id, stack);
+                        }
+                        else if (justRight)
+                        {
+                            SpawnItem(entry.Id, 1);
+                        }
+                    }
+                }
+            }
+
+            s_itemScroll = DrawInteractiveScrollbar(
+                sb, x + w - scrollW - 2, listY + 2, scrollW, listH - 4,
+                s_itemScroll, visibleRows, totalRows, mx, my, leftDown, justLeft);
         }
         else
         {
-            DrawScrollbar(sb, x + w - scrollW - 2, listY + 2, scrollW, listH - 4, s_itemScroll, visibleRows, filtered.Count);
+            const int rowH = 30;
+            int visibleRows = Math.Max(1, (listH - 4) / rowH);
+            int maxScroll = Math.Max(0, filtered.Count - visibleRows);
+
+            if (scrollDelta != 0 && mx >= x && mx <= x + w && my >= listY && my <= listY + listH)
+            {
+                s_itemScroll += scrollDelta > 0 ? -3 : 3;
+            }
+            s_itemScroll = Math.Clamp(s_itemScroll, 0, maxScroll);
+
+            int rowW = w - scrollW - 4;
+            for (int i = 0; i < visibleRows; i++)
+            {
+                int idx = s_itemScroll + i;
+                if (idx >= filtered.Count) break;
+
+                ItemEntry entry = filtered[idx];
+                int ry = listY + 2 + i * rowH;
+                bool hover = mx >= x + 2 && mx <= x + 2 + rowW && my >= ry && my < ry + rowH - 1;
+                uint rowCol = hover ? ColBtnHover : (i % 2 == 0 ? ColRowEven : ColRowOdd);
+
+                DrawFilledRect(sb, x + 2, ry, rowW, rowH - 2, rowCol);
+                DrawItemIcon(sb, entry.Id, x + 6, ry + 2, 24);
+
+                string title = $"{entry.Name}  #{entry.Id}";
+                DrawText(sb, Truncate(title, 52), x + 36, ry + 5, ColText, 0.78f);
+                DrawTextRight(sb, $"[{entry.ModName}]", x + rowW - 8, ry + 6, entry.IsModded ? ColMuted : Rgba(125, 175, 255), 0.70f);
+
+                if (hover)
+                {
+                    s_hoverItem = entry;
+                    s_hoverX = mx;
+                    s_hoverY = my;
+
+                    if (justLeft)
+                    {
+                        int stack = shiftDown ? entry.MaxStack : GetSelectedStack(entry.MaxStack);
+                        SpawnItem(entry.Id, stack);
+                    }
+                    else if (justRight)
+                    {
+                        SpawnItem(entry.Id, 1);
+                    }
+                }
+            }
+
+            s_itemScroll = DrawInteractiveScrollbar(
+                sb, x + w - scrollW - 2, listY + 2, scrollW, listH - 4,
+                s_itemScroll, visibleRows, filtered.Count, mx, my, leftDown, justLeft);
         }
     }
 
+    private static int GetSelectedStack(int maxStack)
+    {
+        return s_stackPreset switch
+        {
+            StackPreset.Ten => 10,
+            StackPreset.Hundred => 100,
+            StackPreset.Max => maxStack,
+            _ => 1,
+        };
+    }
+
+    private static void DrawItemTooltip(object sb, ItemEntry item, int mx, int my, int screenW, int screenH)
+    {
+        string line1 = $"{item.Name}  (#{item.Id})";
+        string line2 = $"[{item.ModName}]  |  Max Stack: {item.MaxStack}";
+        string line3 = item.StatsSummary;
+        string line4 = "L-Click: Spawn | Shift+L: Max | R-Click: x1";
+
+        bool hasStats = !string.IsNullOrEmpty(line3);
+        int lines = hasStats ? 4 : 3;
+        int pad = 8;
+        int lineH = 18;
+        int tipH = pad * 2 + lines * lineH;
+
+        object? font = GetMouseFont();
+        float maxW = 240f;
+        if (font != null && s_measureTextWidthFn != null)
+        {
+            maxW = Math.Max(maxW, s_measureTextWidthFn(font, line1) * 0.80f);
+            maxW = Math.Max(maxW, s_measureTextWidthFn(font, line2) * 0.72f);
+            if (hasStats) maxW = Math.Max(maxW, s_measureTextWidthFn(font, line3) * 0.72f);
+            maxW = Math.Max(maxW, s_measureTextWidthFn(font, line4) * 0.66f);
+        }
+        int tipW = (int)MathF.Ceiling(maxW) + pad * 2 + 6;
+
+        int tx = mx + 18;
+        int ty = my + 18;
+        if (tx + tipW > screenW - 8) tx = Math.Max(8, mx - tipW - 12);
+        if (ty + tipH > screenH - 8) ty = Math.Max(8, my - tipH - 12);
+
+        DrawFilledRect(sb, tx, ty, tipW, tipH, ColTooltipBg);
+        DrawBorder(sb, tx, ty, tipW, tipH, ColAccent);
+
+        int cy = ty + pad;
+        DrawText(sb, line1, tx + pad, cy, GetRarityColor(item.Rare), 0.80f);
+        cy += lineH;
+        DrawText(sb, line2, tx + pad, cy, item.IsModded ? Rgba(196, 181, 253) : Rgba(147, 197, 253), 0.72f);
+        cy += lineH;
+        if (hasStats)
+        {
+            DrawText(sb, line3, tx + pad, cy, ColText, 0.72f);
+            cy += lineH;
+        }
+        DrawText(sb, line4, tx + pad, cy, ColMuted, 0.66f);
+    }
+
+    private static uint GetRarityColor(int rare)
+    {
+        return rare switch
+        {
+            -1 => Rgba(140, 140, 140),
+            1 => Rgba(150, 150, 255),
+            2 => Rgba(150, 255, 150),
+            3 => Rgba(255, 200, 150),
+            4 => Rgba(255, 150, 150),
+            5 => Rgba(255, 150, 255),
+            6 => Rgba(210, 160, 255),
+            7 => Rgba(150, 255, 10),
+            8 => Rgba(255, 255, 10),
+            9 => Rgba(5, 200, 255),
+            10 => Rgba(255, 40, 100),
+            >= 11 => Rgba(180, 40, 255),
+            _ => ColText,
+        };
+    }
+
     // =========================================================================
-    // Tab 2: Player (Singleplayer Only)
+    // Tab 2: Player (Full QoL Toggles & Quick Actions)
     // =========================================================================
     private static void DrawPlayerTab(object sb, int x, int y, int w, int h, int mx, int my, bool justLeft)
     {
-        if (IsMultiplayer()) return;
-
-        DrawText(sb, "Toggles (Singleplayer Only)", x + 2, y, ColMuted, 0.76f);
+        DrawText(sb, "Player Toggles", x + 2, y, ColMuted, 0.76f);
         int colW = (w - 10) / 2;
-        int btnH = 32;
-        int cy = y + 22;
+        int btnH = 30;
+        int cy = y + 20;
 
         if (DrawToggleButton(sb, "God Mode", s_godMode, x, cy, colW, btnH, mx, my, justLeft))
         {
@@ -1648,7 +2197,7 @@ public static class IosDebugMenu
             SetToast(s_infFlight ? "Infinite Flight ON" : "Infinite Flight OFF");
         }
 
-        cy += btnH + 8;
+        cy += btnH + 6;
         if (DrawToggleButton(sb, "Infinite Mana", s_infMana, x, cy, colW, btnH, mx, my, justLeft))
         {
             s_infMana = !s_infMana;
@@ -1660,55 +2209,85 @@ public static class IosDebugMenu
             SetToast(s_noClip ? "No-Clip ON" : "No-Clip OFF");
         }
 
-        cy += btnH + 8;
+        cy += btnH + 6;
         string speedLabel = $"Move Speed Boost: {s_speedMult}x";
         if (DrawToggleButton(sb, speedLabel, s_speedMult > 1, x, cy, colW, btnH, mx, my, justLeft))
         {
-            s_speedMult = s_speedMult == 1 ? 2 : (s_speedMult == 2 ? 3 : 1);
+            s_speedMult = s_speedMult switch { 1 => 2, 2 => 3, 3 => 5, _ => 1 };
             SetToast($"Move Speed {s_speedMult}x");
         }
-
-        cy += btnH + 18;
-        DrawText(sb, "Quick Actions", x + 2, cy, ColMuted, 0.76f);
-        cy += 22;
-
-        if (DrawButton(sb, "Full Heal & Mana", x, cy, colW, btnH, mx, my, justLeft, ColBtn, ColBtnHover, 0.80f))
+        if (DrawToggleButton(sb, "All Senses (Spelunk/Hunt/NV)", s_allSenses, x + colW + 10, cy, colW, btnH, mx, my, justLeft))
         {
+            s_allSenses = !s_allSenses;
+            SetToast(s_allSenses ? "All Senses ON" : "All Senses OFF");
+        }
+
+        cy += btnH + 6;
+        if (DrawToggleButton(sb, "Infinite Tile Reach", s_infReach, x, cy, colW, btnH, mx, my, justLeft))
+        {
+            s_infReach = !s_infReach;
+            if (!s_infReach)
+            {
+                s_plTileRangeXField?.SetValue(null, 5);
+                s_plTileRangeYField?.SetValue(null, 4);
+            }
+            SetToast(s_infReach ? "Infinite Reach ON" : "Infinite Reach OFF");
+        }
+        if (DrawToggleButton(sb, "Instant Respawn", s_instantRespawn, x + colW + 10, cy, colW, btnH, mx, my, justLeft))
+        {
+            s_instantRespawn = !s_instantRespawn;
+            SetToast(s_instantRespawn ? "Instant Respawn ON" : "Instant Respawn OFF");
+        }
+
+        cy += btnH + 6;
+        if (DrawToggleButton(sb, "Auto-Clear Debuffs", s_autoClearDebuffs, x, cy, colW, btnH, mx, my, justLeft))
+        {
+            s_autoClearDebuffs = !s_autoClearDebuffs;
+            SetToast(s_autoClearDebuffs ? "Auto-Clear Debuffs ON" : "Auto-Clear Debuffs OFF");
+        }
+        if (DrawToggleButton(sb, "No Knockback", s_noKnockback, x + colW + 10, cy, colW, btnH, mx, my, justLeft))
+        {
+            s_noKnockback = !s_noKnockback;
+            SetToast(s_noKnockback ? "No Knockback ON" : "No Knockback OFF");
+        }
+
+        cy += btnH + 14;
+        DrawText(sb, "Quick Actions & Held Item", x + 2, cy, ColMuted, 0.76f);
+        cy += 20;
+
+        if (DrawButton(sb, "Full Heal & Mana", x, cy, colW, btnH, mx, my, justLeft, ColBtn, ColBtnHover, 0.78f))
             HealPlayer();
-        }
-        if (DrawButton(sb, "Clear Debuffs", x + colW + 10, cy, colW, btnH, mx, my, justLeft, ColBtn, ColBtnHover, 0.80f))
-        {
+        if (DrawButton(sb, "Clear Debuffs", x + colW + 10, cy, colW, btnH, mx, my, justLeft, ColBtn, ColBtnHover, 0.78f))
             ClearPlayerDebuffs();
-        }
 
-        cy += btnH + 8;
-        if (DrawButton(sb, "Teleport to Spawn", x, cy, colW, btnH, mx, my, justLeft, ColBtn, ColBtnHover, 0.80f))
-        {
+        cy += btnH + 6;
+        if (DrawButton(sb, "Teleport to Spawn", x, cy, colW, btnH, mx, my, justLeft, ColBtn, ColBtnHover, 0.78f))
             TeleportToSpawn();
-        }
-        if (DrawButton(sb, "Click-Teleport (Next Click)", x + colW + 10, cy, colW, btnH, mx, my, justLeft, ColBtn, ColBtnHover, 0.80f))
-        {
+        if (DrawButton(sb, "Click-Teleport (Next Click)", x + colW + 10, cy, colW, btnH, mx, my, justLeft, ColBtn, ColBtnHover, 0.78f))
             ArmClickTeleport();
-        }
 
-        cy += btnH + 8;
-        if (DrawButton(sb, "Reveal Full Map", x, cy, w, btnH, mx, my, justLeft, ColAccentDim, ColAccent, 0.82f))
-        {
+        cy += btnH + 6;
+        if (DrawButton(sb, "Teleport to Last Death", x, cy, colW, btnH, mx, my, justLeft, ColBtn, ColBtnHover, 0.78f))
+            TeleportToLastDeath();
+        if (DrawButton(sb, "Reveal Full Map", x + colW + 10, cy, colW, btnH, mx, my, justLeft, ColAccentDim, ColAccent, 0.78f))
             RevealFullMap();
-        }
+
+        cy += btnH + 6;
+        if (DrawButton(sb, "Reforge Held (Best Prefix)", x, cy, colW, btnH, mx, my, justLeft, ColBtn, ColBtnHover, 0.78f))
+            ReforgeHeldItemBest();
+        if (DrawButton(sb, "Max Stack Held Item", x + colW + 10, cy, colW, btnH, mx, my, justLeft, ColBtn, ColBtnHover, 0.78f))
+            MaxStackHeldItem();
     }
 
     // =========================================================================
-    // Tab 3: World (Singleplayer Only)
+    // Tab 3: World (Time, Speed, Weather, Events, Cleanup, Live Telemetry)
     // =========================================================================
     private static void DrawWorldTab(object sb, int x, int y, int w, int h, int mx, int my, bool justLeft)
     {
-        if (IsMultiplayer()) return;
-
         DrawText(sb, "Time Control", x + 2, y, ColMuted, 0.76f);
-        int cy = y + 22;
+        int cy = y + 20;
         int qW = (w - 30) / 4;
-        int btnH = 32;
+        int btnH = 30;
 
         if (DrawButton(sb, "Dawn", x, cy, qW, btnH, mx, my, justLeft, ColBtn, ColBtnHover, 0.78f))
             SetWorldTime(true, 0.0, "Time -> Dawn");
@@ -1719,8 +2298,9 @@ public static class IosDebugMenu
         if (DrawButton(sb, "Midnight", x + (qW + 10) * 3, cy, qW, btnH, mx, my, justLeft, ColBtn, ColBtnHover, 0.78f))
             SetWorldTime(false, 16200.0, "Time -> Midnight");
 
-        cy += btnH + 8;
-        if (DrawToggleButton(sb, "Freeze Time", s_freezeTime, x, cy, w, btnH, mx, my, justLeft))
+        cy += btnH + 6;
+        int halfW = (w - 10) / 2;
+        if (DrawToggleButton(sb, "Freeze Time", s_freezeTime, x, cy, halfW, btnH, mx, my, justLeft))
         {
             s_freezeTime = !s_freezeTime;
             if (s_freezeTime)
@@ -1730,13 +2310,21 @@ public static class IosDebugMenu
             }
             SetToast(s_freezeTime ? "Time Frozen" : "Time Resumed");
         }
+        if (DrawToggleButton(sb, $"Time Speed: {s_timeSpeedMult}x", s_timeSpeedMult > 1, x + halfW + 10, cy, halfW, btnH, mx, my, justLeft))
+        {
+            s_timeSpeedMult = s_timeSpeedMult switch { 1 => 5, 5 => 20, 20 => 60, _ => 1 };
+            SetToast($"Time Speed {s_timeSpeedMult}x");
+        }
 
-        cy += btnH + 18;
-        DrawText(sb, "Weather", x + 2, cy, ColMuted, 0.76f);
-        cy += 22;
+        cy += btnH + 14;
+        DrawText(sb, "Weather & Events", x + 2, cy, ColMuted, 0.76f);
+        cy += 20;
         int tW = (w - 20) / 3;
         bool raining = (bool)(s_mainRainingField?.GetValue(null) ?? false);
         bool sandstorm = GetSandstormHappening();
+        bool bloodMoon = (bool)(s_mainBloodMoonField?.GetValue(null) ?? false);
+        bool eclipse = (bool)(s_mainEclipseField?.GetValue(null) ?? false);
+        bool slimeRain = (bool)(s_mainSlimeRainField?.GetValue(null) ?? false);
 
         if (DrawToggleButton(sb, raining ? "Rain: ON" : "Rain: OFF", raining, x, cy, tW, btnH, mx, my, justLeft))
             ToggleRain();
@@ -1745,9 +2333,29 @@ public static class IosDebugMenu
         if (DrawButton(sb, "Clear Weather", x + (tW + 10) * 2, cy, tW, btnH, mx, my, justLeft, ColBtn, ColBtnHover, 0.78f))
             ClearWeather();
 
-        cy += btnH + 18;
+        cy += btnH + 6;
+        if (DrawToggleButton(sb, bloodMoon ? "Blood Moon: ON" : "Blood Moon: OFF", bloodMoon, x, cy, tW, btnH, mx, my, justLeft))
+        {
+            bool next = !bloodMoon;
+            if (next) SetWorldTime(false, 0.0, "Blood Moon started");
+            s_mainBloodMoonField?.SetValue(null, next);
+            SetToast(next ? "Blood Moon ON" : "Blood Moon OFF");
+        }
+        if (DrawToggleButton(sb, eclipse ? "Eclipse: ON" : "Eclipse: OFF", eclipse, x + tW + 10, cy, tW, btnH, mx, my, justLeft))
+        {
+            bool next = !eclipse;
+            if (next) SetWorldTime(true, 0.0, "Solar Eclipse started");
+            s_mainEclipseField?.SetValue(null, next);
+            SetToast(next ? "Solar Eclipse ON" : "Solar Eclipse OFF");
+        }
+        if (DrawToggleButton(sb, slimeRain ? "Slime Rain: ON" : "Slime Rain: OFF", slimeRain, x + (tW + 10) * 2, cy, tW, btnH, mx, my, justLeft))
+        {
+            ToggleSlimeRain(slimeRain);
+        }
+
+        cy += btnH + 14;
         DrawText(sb, "Entity Cleanup", x + 2, cy, ColMuted, 0.76f);
-        cy += 22;
+        cy += 20;
 
         if (DrawButton(sb, "Butcher Hostiles", x, cy, tW, btnH, mx, my, justLeft, ColDanger, ColDangerHover, 0.78f))
             ButcherHostileNpcs();
@@ -1755,40 +2363,128 @@ public static class IosDebugMenu
             ClearAllProjectiles();
         if (DrawButton(sb, "Clear Dropped Items", x + (tW + 10) * 2, cy, tW, btnH, mx, my, justLeft, ColBtn, ColBtnHover, 0.78f))
             ClearDroppedItems();
+
+        // Live Telemetry Box
+        cy += btnH + 16;
+        int infoH = Math.Max(46, y + h - cy);
+        DrawFilledRect(sb, x, cy, w, infoH, ColInputBg);
+        DrawBorder(sb, x, cy, w, infoH, ColBorder);
+        DrawText(sb, BuildWorldTelemetryLine1(), x + 10, cy + 7, ColText, 0.74f);
+        DrawText(sb, BuildWorldTelemetryLine2(), x + 10, cy + 25, ColMuted, 0.72f);
+    }
+
+    private static string BuildWorldTelemetryLine1()
+    {
+        object? player = s_mainLocalPlayerProp?.GetValue(null);
+        int tileX = 0, tileY = 0;
+        if (player != null && s_plCenterProp != null && s_vec2XField != null && s_vec2YField != null)
+        {
+            object? center = s_plCenterProp.GetValue(player);
+            if (center != null)
+            {
+                tileX = (int)(Convert.ToSingle(s_vec2XField.GetValue(center)) / 16f);
+                tileY = (int)(Convert.ToSingle(s_vec2YField.GetValue(center)) / 16f);
+            }
+        }
+        bool day = (bool)(s_mainDayTimeField?.GetValue(null) ?? true);
+        double time = Convert.ToDouble(s_mainTimeField?.GetValue(null) ?? 0.0);
+        double totalHours = (day ? 4.5 + time / 3600.0 : 19.5 + time / 3600.0) % 24.0;
+        int hh = (int)totalHours;
+        int mm = (int)((totalHours - hh) * 60.0);
+        return $"Player Tile: ({tileX}, {tileY})   |   World Time: {hh:00}:{mm:00} ({(day ? "Day" : "Night")})";
+    }
+
+    private static string BuildWorldTelemetryLine2()
+    {
+        int activeNpcs = CountActiveEntities(s_mainNpcArrayField, s_npcActiveField);
+        int activeProjs = CountActiveEntities(s_mainProjArrayField, s_projActiveField);
+        int netMode = (int)(s_mainNetModeField?.GetValue(null) ?? 0);
+        return $"Active NPCs: {activeNpcs}   |   Active Projectiles: {activeProjs}   |   NetMode: {netMode}";
+    }
+
+    private static int CountActiveEntities(FieldInfo? arrField, FieldInfo? activeField)
+    {
+        if (arrField == null || activeField == null) return 0;
+        if (arrField.GetValue(null) is not Array arr) return 0;
+        int count = 0;
+        for (int i = 0; i < arr.Length; i++)
+        {
+            object? e = arr.GetValue(i);
+            if (e != null && (bool)(activeField.GetValue(e) ?? false)) count++;
+        }
+        return count;
     }
 
     // =========================================================================
-    // Tab 4: NPCs / Bosses (Singleplayer Only)
+    // Tab 4: NPCs / Bosses (All/Bosses/Town/Mod + Qty + Right-Click Cursor Spawn)
     // =========================================================================
-    private static void DrawNpcsTab(object sb, int x, int y, int w, int h, int mx, int my, bool justLeft, int scrollDelta)
+    private static void DrawNpcsTab(
+        object sb,
+        int x,
+        int y,
+        int w,
+        int h,
+        int mx,
+        int my,
+        bool leftDown,
+        bool justLeft,
+        bool justRight,
+        int scrollDelta)
     {
-        if (IsMultiplayer()) return;
         EnsureNpcCatalog();
 
         int barH = 26;
-        int bossBtnW = 100;
+        int butcherW = 74;
+        int qtyW = 54;
+        int filterW = 86;
         int clearW = 24;
-        int searchW = w - bossBtnW - clearW - 12;
+        int searchW = Math.Max(120, w - butcherW - qtyW - filterW - clearW - 16);
 
-        DrawSearchBox(sb, x, y, searchW, barH, s_npcSearch, "Search NPCs / Bosses by name, mod, or #id...", mx, my, justLeft);
-
-        if (DrawButton(sb, "C", x + searchW + 4, y, clearW, barH, mx, my, justLeft, ColBtn, ColBtnHover, 0.74f))
+        DrawSearchBox(sb, x, y, searchW, barH, s_npcSearch, "Search NPCs / Bosses (L: Near, R: Cursor)...", mx, my, justLeft, justRight, () =>
         {
             s_npcSearch = string.Empty;
             s_npcScroll = 0;
-        }
+        });
 
-        if (DrawToggleButton(sb, s_npcBossOnly ? "Filter: Bosses" : "Filter: All", s_npcBossOnly, x + w - bossBtnW, y, bossBtnW, barH, mx, my, justLeft))
+        int bx = x + searchW + 4;
+        if (DrawButton(sb, "C", bx, y, clearW, barH, mx, my, justLeft, ColBtn, ColBtnHover, 0.74f))
         {
-            s_npcBossOnly = !s_npcBossOnly;
+            s_npcSearch = string.Empty;
+            s_searchSelectAll = false;
             s_npcScroll = 0;
+        }
+        bx += clearW + 4;
+
+        string filterLabel = s_npcFilter switch
+        {
+            NpcFilter.Bosses => "Bosses",
+            NpcFilter.Town => "Town",
+            NpcFilter.Modded => "Modded",
+            _ => "All NPCs"
+        };
+        if (DrawButton(sb, filterLabel, bx, y, filterW, barH, mx, my, justLeft, ColBtn, ColBtnHover, 0.74f))
+        {
+            s_npcFilter = (NpcFilter)(((int)s_npcFilter + 1) % 4);
+            s_npcScroll = 0;
+        }
+        bx += filterW + 4;
+
+        if (DrawButton(sb, $"x{s_npcSpawnQty}", bx, y, qtyW, barH, mx, my, justLeft, ColAccentDim, ColAccent, 0.74f))
+        {
+            s_npcSpawnQty = s_npcSpawnQty == 1 ? 5 : (s_npcSpawnQty == 5 ? 10 : 1);
+        }
+        bx += qtyW + 4;
+
+        if (DrawButton(sb, "Butcher", bx, y, w - (bx - x), barH, mx, my, justLeft, ColDanger, ColDangerHover, 0.74f))
+        {
+            ButcherHostileNpcs();
         }
 
         List<NpcEntry> filtered = GetFilteredNpcs();
         int listY = y + barH + 8;
         int listH = h - barH - 8;
         int rowH = 28;
-        int visibleRows = Math.Max(1, listH / rowH);
+        int visibleRows = Math.Max(1, (listH - 4) / rowH);
         int maxScroll = Math.Max(0, filtered.Count - visibleRows);
 
         if (scrollDelta != 0 && mx >= x && mx <= x + w && my >= listY && my <= listY + listH)
@@ -1800,7 +2496,7 @@ public static class IosDebugMenu
         DrawFilledRect(sb, x, listY, w, listH, ColInputBg);
         DrawBorder(sb, x, listY, w, listH, ColBorder);
 
-        int scrollW = 8;
+        int scrollW = 10;
         int rowW = w - scrollW - 4;
 
         for (int i = 0; i < visibleRows; i++)
@@ -1813,15 +2509,20 @@ public static class IosDebugMenu
             bool hover = mx >= x + 2 && mx <= x + 2 + rowW && my >= ry && my < ry + rowH - 1;
             DrawFilledRect(sb, x + 2, ry, rowW, rowH - 2, hover ? ColBtnHover : (i % 2 == 0 ? ColRowEven : ColRowOdd));
 
-            string prefix = entry.IsBoss ? "[BOSS] " : "";
-            string title = $"{prefix}{entry.Name}  #{entry.Id}";
-            uint nameCol = entry.IsBoss ? Rgba(251, 191, 36) : ColText;
-            DrawText(sb, Truncate(title, 46), x + 10, ry + 5, nameCol, 0.78f);
+            string prefix = entry.IsBoss ? "[BOSS] " : (entry.IsTown ? "[Town] " : "");
+            string hpStr = entry.LifeMax > 0 ? $" ({entry.LifeMax:N0} HP)" : "";
+            string title = $"{prefix}{entry.Name} #{entry.Id}{hpStr}";
+            uint nameCol = entry.IsBoss ? Rgba(251, 191, 36) : (entry.IsTown ? Rgba(134, 239, 172) : ColText);
+            DrawText(sb, Truncate(title, 54), x + 10, ry + 5, nameCol, 0.76f);
             DrawTextRight(sb, $"[{entry.ModName}]", x + rowW - 8, ry + 6, entry.IsModded ? ColMuted : Rgba(125, 175, 255), 0.70f);
 
             if (hover && justLeft)
             {
-                SpawnNpc(entry);
+                SpawnNpc(entry, s_npcSpawnQty, atCursor: false);
+            }
+            else if (hover && justRight)
+            {
+                SpawnNpc(entry, 1, atCursor: true);
             }
         }
 
@@ -1831,32 +2532,74 @@ public static class IosDebugMenu
         }
         else
         {
-            DrawScrollbar(sb, x + w - scrollW - 2, listY + 2, scrollW, listH - 4, s_npcScroll, visibleRows, filtered.Count);
+            s_npcScroll = DrawInteractiveScrollbar(
+                sb, x + w - scrollW - 2, listY + 2, scrollW, listH - 4,
+                s_npcScroll, visibleRows, filtered.Count, mx, my, leftDown, justLeft);
         }
     }
 
     // =========================================================================
-    // Tab 5: Buffs (Singleplayer Only)
+    // Tab 5: Buffs (2-Column Icon Tiles + Filter + Duration Presets)
     // =========================================================================
-    private static void DrawBuffsTab(object sb, int x, int y, int w, int h, int mx, int my, bool justLeft, int scrollDelta)
+    private static void DrawBuffsTab(
+        object sb,
+        int x,
+        int y,
+        int w,
+        int h,
+        int mx,
+        int my,
+        bool leftDown,
+        bool justLeft,
+        bool justRight,
+        int scrollDelta)
     {
-        if (IsMultiplayer()) return;
         EnsureBuffCatalog();
 
         int barH = 26;
-        int clearBuffsW = 104;
+        int clearBuffsW = 84;
+        int durW = 64;
+        int filterW = 76;
         int clearW = 24;
-        int searchW = w - clearBuffsW - clearW - 12;
+        int searchW = Math.Max(120, w - clearBuffsW - durW - filterW - clearW - 16);
 
-        DrawSearchBox(sb, x, y, searchW, barH, s_buffSearch, "Search buffs by name, mod, or #id...", mx, my, justLeft);
-
-        if (DrawButton(sb, "C", x + searchW + 4, y, clearW, barH, mx, my, justLeft, ColBtn, ColBtnHover, 0.74f))
+        DrawSearchBox(sb, x, y, searchW, barH, s_buffSearch, "Search buffs by name, mod, or #id...", mx, my, justLeft, justRight, () =>
         {
             s_buffSearch = string.Empty;
             s_buffScroll = 0;
-        }
+        });
 
-        if (DrawButton(sb, "Clear All Buffs", x + w - clearBuffsW, y, clearBuffsW, barH, mx, my, justLeft, ColDanger, ColDangerHover, 0.74f))
+        int bx = x + searchW + 4;
+        if (DrawButton(sb, "C", bx, y, clearW, barH, mx, my, justLeft, ColBtn, ColBtnHover, 0.74f))
+        {
+            s_buffSearch = string.Empty;
+            s_searchSelectAll = false;
+            s_buffScroll = 0;
+        }
+        bx += clearW + 4;
+
+        string bfLabel = s_buffFilter switch
+        {
+            BuffFilter.Buffs => "Buffs",
+            BuffFilter.Debuffs => "Debuffs",
+            BuffFilter.Modded => "Modded",
+            _ => "All"
+        };
+        if (DrawButton(sb, bfLabel, bx, y, filterW, barH, mx, my, justLeft, ColBtn, ColBtnHover, 0.74f))
+        {
+            s_buffFilter = (BuffFilter)(((int)s_buffFilter + 1) % 4);
+            s_buffScroll = 0;
+        }
+        bx += filterW + 4;
+
+        string durLabel = s_buffDurationMode switch { 0 => "5m", 1 => "30m", _ => "10h" };
+        if (DrawButton(sb, durLabel, bx, y, durW, barH, mx, my, justLeft, ColAccentDim, ColAccent, 0.74f))
+        {
+            s_buffDurationMode = (s_buffDurationMode + 1) % 3;
+        }
+        bx += durW + 4;
+
+        if (DrawButton(sb, "Clear All", bx, y, w - (bx - x), barH, mx, my, justLeft, ColDanger, ColDangerHover, 0.74f))
         {
             ClearAllPlayerBuffs();
         }
@@ -1864,9 +2607,15 @@ public static class IosDebugMenu
         List<BuffEntry> filtered = GetFilteredBuffs();
         int listY = y + barH + 8;
         int listH = h - barH - 8;
-        int rowH = 28;
-        int visibleRows = Math.Max(1, listH / rowH);
-        int maxScroll = Math.Max(0, filtered.Count - visibleRows);
+        int scrollW = 10;
+        int innerW = w - scrollW - 6;
+
+        const int cols = 2;
+        const int rowH = 34;
+        int colW = (innerW - 6) / cols;
+        int totalRows = (filtered.Count + cols - 1) / cols;
+        int visibleRows = Math.Max(1, (listH - 4) / rowH);
+        int maxScroll = Math.Max(0, totalRows - visibleRows);
 
         if (scrollDelta != 0 && mx >= x && mx <= x + w && my >= listY && my <= listY + listH)
         {
@@ -1877,28 +2626,34 @@ public static class IosDebugMenu
         DrawFilledRect(sb, x, listY, w, listH, ColInputBg);
         DrawBorder(sb, x, listY, w, listH, ColBorder);
 
-        int scrollW = 8;
-        int rowW = w - scrollW - 4;
-
-        for (int i = 0; i < visibleRows; i++)
+        for (int row = 0; row < visibleRows; row++)
         {
-            int idx = s_buffScroll + i;
-            if (idx >= filtered.Count) break;
+            int dataRow = s_buffScroll + row;
+            if (dataRow >= totalRows) break;
 
-            BuffEntry entry = filtered[idx];
-            int ry = listY + 2 + i * rowH;
-            bool hover = mx >= x + 2 && mx <= x + 2 + rowW && my >= ry && my < ry + rowH - 1;
-            DrawFilledRect(sb, x + 2, ry, rowW, rowH - 2, hover ? ColBtnHover : (i % 2 == 0 ? ColRowEven : ColRowOdd));
-
-            string tag = entry.IsDebuff ? "[Debuff] " : "";
-            string title = $"{tag}{entry.Name}  #{entry.Id}";
-            uint nameCol = entry.IsDebuff ? Rgba(248, 113, 113) : ColText;
-            DrawText(sb, Truncate(title, 46), x + 10, ry + 5, nameCol, 0.78f);
-            DrawTextRight(sb, $"[{entry.ModName}]", x + rowW - 8, ry + 6, entry.IsModded ? ColMuted : Rgba(125, 175, 255), 0.70f);
-
-            if (hover && justLeft)
+            int ry = listY + 3 + row * rowH;
+            for (int col = 0; col < cols; col++)
             {
-                ApplyPlayerBuff(entry);
+                int idx = dataRow * cols + col;
+                if (idx >= filtered.Count) break;
+
+                BuffEntry entry = filtered[idx];
+                int cx = x + 3 + col * (colW + 4);
+                bool hover = mx >= cx && mx <= cx + colW && my >= ry && my < ry + rowH - 2;
+                DrawFilledRect(sb, cx, ry, colW, rowH - 3, hover ? ColBtnHover : ColTileBg);
+                DrawBorder(sb, cx, ry, colW, rowH - 3, hover ? ColAccent : ColBorder);
+
+                DrawBuffIcon(sb, entry.Id, cx + 4, ry + 3, 24);
+
+                string title = $"{entry.Name} #{entry.Id}";
+                uint nameCol = entry.IsDebuff ? Rgba(248, 113, 113) : ColText;
+                DrawText(sb, Truncate(title, 26), cx + 33, ry + 2, nameCol, 0.72f);
+                DrawText(sb, $"[{entry.ModName}]", cx + 33, ry + 16, ColMuted, 0.62f);
+
+                if (hover && justLeft)
+                {
+                    ApplyPlayerBuff(entry);
+                }
             }
         }
 
@@ -1908,19 +2663,25 @@ public static class IosDebugMenu
         }
         else
         {
-            DrawScrollbar(sb, x + w - scrollW - 2, listY + 2, scrollW, listH - 4, s_buffScroll, visibleRows, filtered.Count);
+            s_buffScroll = DrawInteractiveScrollbar(
+                sb, x + w - scrollW - 2, listY + 2, scrollW, listH - 4,
+                s_buffScroll, visibleRows, totalRows, mx, my, leftDown, justLeft);
         }
     }
 
     // =========================================================================
-    // Catalog Builders & Filter Caches
+    // Catalog Builders & Multi-Token Search
     // =========================================================================
     private static void ClearCatalogs()
     {
         s_visible = false;
         s_searchFocused = false;
+        s_searchSelectAll = false;
         s_dragging = false;
+        s_resizing = false;
+        s_draggingScroll = false;
         s_pendingCursorTeleport = false;
+        s_hoverItem = null;
         s_lastDrawMx = -1;
         s_lastDrawMy = -1;
         s_modNameCache.Clear();
@@ -1936,6 +2697,22 @@ public static class IosDebugMenu
         s_cachedMagicPixelTex = null;
         s_cachedFont = null;
         s_mapUpdateFn = null;
+    }
+
+    private static bool MatchesMultiToken(string searchBlob, string[] tokens)
+    {
+        for (int i = 0; i < tokens.Length; i++)
+        {
+            if (!searchBlob.Contains(tokens[i], StringComparison.Ordinal)) return false;
+        }
+        return true;
+    }
+
+    private static string[] TokenizeQuery(string query)
+    {
+        string trimmed = query.Trim().ToLowerInvariant();
+        if (trimmed.Length == 0) return Array.Empty<string>();
+        return trimmed.Split(' ', StringSplitOptions.RemoveEmptyEntries);
     }
 
     private static string GetModDisplayName(MethodInfo? getModEntityMethod, ref PropertyInfo? modPropCache, int id)
@@ -1990,26 +2767,68 @@ public static class IosDebugMenu
 
             string modName = GetModDisplayName(s_getModItemMethod, ref s_modPropOnItem, id);
             bool isModded = modName != "Vanilla";
-            int maxStack = 9999;
 
-            if (samples != null && samples.Contains(id))
-            {
-                object? sampleItem = samples[id];
-                if (sampleItem != null && s_itemMaxStackField != null)
-                {
-                    maxStack = Math.Max(1, (int)(s_itemMaxStackField.GetValue(sampleItem) ?? 1));
-                }
-            }
-
-            list.Add(new ItemEntry
+            var entry = new ItemEntry
             {
                 Id = id,
                 Name = name,
                 ModName = modName,
                 IsModded = isModded,
-                MaxStack = maxStack,
-                SearchBlob = $"{name} {modName} {id}".ToLowerInvariant(),
-            });
+                MaxStack = 9999,
+            };
+
+            if (samples != null && samples.Contains(id))
+            {
+                object? s = samples[id];
+                if (s != null)
+                {
+                    entry.MaxStack = Math.Max(1, (int)(s_itemMaxStackField?.GetValue(s) ?? 1));
+                    entry.Damage = (int)(s_itemDamageField?.GetValue(s) ?? 0);
+                    entry.Crit = (int)(s_itemCritField?.GetValue(s) ?? 0);
+                    entry.Defense = (int)(s_itemDefenseField?.GetValue(s) ?? 0);
+                    entry.Rare = (int)(s_itemRareField?.GetValue(s) ?? 0);
+                    entry.Pick = (int)(s_itemPickField?.GetValue(s) ?? 0);
+                    entry.Axe = (int)(s_itemAxeField?.GetValue(s) ?? 0);
+                    entry.Hammer = (int)(s_itemHammerField?.GetValue(s) ?? 0);
+                    entry.HealLife = (int)(s_itemHealLifeField?.GetValue(s) ?? 0);
+                    entry.HealMana = (int)(s_itemHealManaField?.GetValue(s) ?? 0);
+
+                    bool acc = (bool)(s_itemAccessoryField?.GetValue(s) ?? false);
+                    bool cons = (bool)(s_itemConsumableField?.GetValue(s) ?? false);
+                    bool mat = (bool)(s_itemMaterialField?.GetValue(s) ?? false);
+                    bool vanity = (bool)(s_itemVanityField?.GetValue(s) ?? false);
+                    int ammo = (int)(s_itemAmmoField?.GetValue(s) ?? 0);
+                    int cTile = (int)(s_itemCreateTileField?.GetValue(s) ?? -1);
+                    int cWall = (int)(s_itemCreateWallField?.GetValue(s) ?? -1);
+                    int head = (int)(s_itemHeadSlotField?.GetValue(s) ?? -1);
+                    int body = (int)(s_itemBodySlotField?.GetValue(s) ?? -1);
+                    int leg = (int)(s_itemLegSlotField?.GetValue(s) ?? -1);
+
+                    entry.IsTool = entry.Pick > 0 || entry.Axe > 0 || entry.Hammer > 0;
+                    entry.IsWeapon = entry.Damage > 0 && !entry.IsTool && ammo == 0;
+                    entry.IsArmor = (head >= 0 || body >= 0 || leg >= 0) && !vanity;
+                    entry.IsAccessory = acc;
+                    entry.IsPlaceable = cTile >= 0 || cWall >= 0;
+                    entry.IsConsumable = cons && !entry.IsPlaceable;
+                    entry.IsMaterial = mat;
+
+                    var parts = new List<string>(4);
+                    if (entry.Damage > 0) parts.Add($"Dmg {entry.Damage}");
+                    if (entry.Crit > 0) parts.Add($"Crit {entry.Crit + 4}%");
+                    if (entry.Defense > 0) parts.Add($"Def {entry.Defense}");
+                    if (entry.Pick > 0) parts.Add($"Pick {entry.Pick}%");
+                    if (entry.Axe > 0) parts.Add($"Axe {entry.Axe * 5}%");
+                    if (entry.Hammer > 0) parts.Add($"Hammer {entry.Hammer}%");
+                    if (entry.HealLife > 0) parts.Add($"HP +{entry.HealLife}");
+                    if (entry.HealMana > 0) parts.Add($"MP +{entry.HealMana}");
+                    if (entry.IsAccessory) parts.Add("Accessory");
+                    if (entry.IsMaterial) parts.Add("Material");
+                    entry.StatsSummary = string.Join(" | ", parts);
+                }
+            }
+
+            entry.SearchBlob = $"{name} {modName} #{id} {id}".ToLowerInvariant();
+            list.Add(entry);
         }
 
         s_allItems = list;
@@ -2019,16 +2838,33 @@ public static class IosDebugMenu
     private static List<ItemEntry> GetFilteredItems()
     {
         if (s_allItems == null) return new List<ItemEntry>();
-        string key = $"{s_itemSearch}|{(int)s_itemSourceFilter}";
+        string key = $"{s_itemSearch}|{(int)s_itemSourceFilter}|{(int)s_itemCategory}";
         if (s_filteredItems != null && s_lastItemQueryKey == key) return s_filteredItems;
 
-        string q = s_itemSearch.Trim().ToLowerInvariant();
-        var res = new List<ItemEntry>(q.Length == 0 ? s_allItems.Count : 128);
+        string[] tokens = TokenizeQuery(s_itemSearch);
+        var res = new List<ItemEntry>(tokens.Length == 0 ? s_allItems.Count : 128);
         foreach (ItemEntry item in s_allItems)
         {
             if (s_itemSourceFilter == SourceFilter.Modded && !item.IsModded) continue;
             if (s_itemSourceFilter == SourceFilter.Vanilla && item.IsModded) continue;
-            if (q.Length > 0 && !item.SearchBlob.Contains(q, StringComparison.Ordinal)) continue;
+
+            if (s_itemCategory != ItemCategory.All)
+            {
+                bool catMatch = s_itemCategory switch
+                {
+                    ItemCategory.Weapons => item.IsWeapon,
+                    ItemCategory.Tools => item.IsTool,
+                    ItemCategory.Armor => item.IsArmor,
+                    ItemCategory.Accessories => item.IsAccessory,
+                    ItemCategory.Consumables => item.IsConsumable,
+                    ItemCategory.Placeables => item.IsPlaceable,
+                    ItemCategory.Materials => item.IsMaterial,
+                    _ => true,
+                };
+                if (!catMatch) continue;
+            }
+
+            if (tokens.Length > 0 && !MatchesMultiToken(item.SearchBlob, tokens)) continue;
             res.Add(item);
         }
 
@@ -2055,12 +2891,20 @@ public static class IosDebugMenu
 
             string modName = GetModDisplayName(s_getModNpcMethod, ref s_modPropOnNpc, id);
             bool isBoss = bestiaryBoss != null && id < bestiaryBoss.Length && bestiaryBoss[id];
-            if (!isBoss && samples != null && samples.Contains(id))
+            bool isTown = false;
+            int lifeMax = 0;
+
+            if (samples != null && samples.Contains(id))
             {
-                object? sampleNpc = samples[id];
-                if (sampleNpc != null && s_npcBossField != null)
+                object? s = samples[id];
+                if (s != null)
                 {
-                    isBoss = (bool)(s_npcBossField.GetValue(sampleNpc) ?? false);
+                    if (!isBoss && s_npcBossField != null)
+                        isBoss = (bool)(s_npcBossField.GetValue(s) ?? false);
+                    if (s_npcTownField != null)
+                        isTown = (bool)(s_npcTownField.GetValue(s) ?? false);
+                    if (s_npcLifeMaxField != null)
+                        lifeMax = (int)(s_npcLifeMaxField.GetValue(s) ?? 0);
                 }
             }
 
@@ -2071,7 +2915,9 @@ public static class IosDebugMenu
                 ModName = modName,
                 IsModded = modName != "Vanilla",
                 IsBoss = isBoss,
-                SearchBlob = $"{name} {modName} {id}".ToLowerInvariant(),
+                IsTown = isTown,
+                LifeMax = lifeMax,
+                SearchBlob = $"{name} {modName} #{id} {id}".ToLowerInvariant(),
             });
         }
 
@@ -2082,15 +2928,17 @@ public static class IosDebugMenu
     private static List<NpcEntry> GetFilteredNpcs()
     {
         if (s_allNpcs == null) return new List<NpcEntry>();
-        string key = $"{s_npcSearch}|{(s_npcBossOnly ? 1 : 0)}";
+        string key = $"{s_npcSearch}|{(int)s_npcFilter}";
         if (s_filteredNpcs != null && s_lastNpcQueryKey == key) return s_filteredNpcs;
 
-        string q = s_npcSearch.Trim().ToLowerInvariant();
-        var res = new List<NpcEntry>(q.Length == 0 ? s_allNpcs.Count : 64);
+        string[] tokens = TokenizeQuery(s_npcSearch);
+        var res = new List<NpcEntry>(tokens.Length == 0 ? s_allNpcs.Count : 64);
         foreach (NpcEntry npc in s_allNpcs)
         {
-            if (s_npcBossOnly && !npc.IsBoss) continue;
-            if (q.Length > 0 && !npc.SearchBlob.Contains(q, StringComparison.Ordinal)) continue;
+            if (s_npcFilter == NpcFilter.Bosses && !npc.IsBoss) continue;
+            if (s_npcFilter == NpcFilter.Town && !npc.IsTown) continue;
+            if (s_npcFilter == NpcFilter.Modded && !npc.IsModded) continue;
+            if (tokens.Length > 0 && !MatchesMultiToken(npc.SearchBlob, tokens)) continue;
             res.Add(npc);
         }
 
@@ -2124,7 +2972,7 @@ public static class IosDebugMenu
                 ModName = modName,
                 IsModded = modName != "Vanilla",
                 IsDebuff = isDebuff,
-                SearchBlob = $"{name} {modName} {id}".ToLowerInvariant(),
+                SearchBlob = $"{name} {modName} #{id} {id}".ToLowerInvariant(),
             });
         }
 
@@ -2135,14 +2983,17 @@ public static class IosDebugMenu
     private static List<BuffEntry> GetFilteredBuffs()
     {
         if (s_allBuffs == null) return new List<BuffEntry>();
-        string key = s_buffSearch;
+        string key = $"{s_buffSearch}|{(int)s_buffFilter}";
         if (s_filteredBuffs != null && s_lastBuffQueryKey == key) return s_filteredBuffs;
 
-        string q = s_buffSearch.Trim().ToLowerInvariant();
-        var res = new List<BuffEntry>(q.Length == 0 ? s_allBuffs.Count : 64);
+        string[] tokens = TokenizeQuery(s_buffSearch);
+        var res = new List<BuffEntry>(tokens.Length == 0 ? s_allBuffs.Count : 64);
         foreach (BuffEntry buff in s_allBuffs)
         {
-            if (q.Length > 0 && !buff.SearchBlob.Contains(q, StringComparison.Ordinal)) continue;
+            if (s_buffFilter == BuffFilter.Buffs && buff.IsDebuff) continue;
+            if (s_buffFilter == BuffFilter.Debuffs && !buff.IsDebuff) continue;
+            if (s_buffFilter == BuffFilter.Modded && !buff.IsModded) continue;
+            if (tokens.Length > 0 && !MatchesMultiToken(buff.SearchBlob, tokens)) continue;
             res.Add(buff);
         }
 
@@ -2152,8 +3003,16 @@ public static class IosDebugMenu
     }
 
     // =========================================================================
-    // Actions (Item Spawning + Singleplayer-Guarded Actions)
+    // Actions (Full Access in Both Singleplayer & Multiplayer)
     // =========================================================================
+    private static void SyncInventorySlotIfMp(int slot, object itemObj)
+    {
+        if (!IsMultiplayer() || s_netSendDataMethod == null) return;
+        int myPlayer = (int)(s_mainMyPlayerField?.GetValue(null) ?? 0);
+        int prefix = Convert.ToInt32(s_itemPrefixField?.GetValue(itemObj) ?? 0);
+        InvokeWithDefaults(s_netSendDataMethod, null, 5, -1, -1, null, myPlayer, (float)slot, (float)prefix);
+    }
+
     private static void SpawnItem(int itemId, int desiredStack)
     {
         try
@@ -2164,26 +3023,51 @@ public static class IosDebugMenu
 
             int targetSlot = -1;
             object? targetItem = null;
+            bool stackedIntoExisting = false;
 
-            // Search main inventory + hotbar (slots 0..49)
             int limit = Math.Min(50, inv.Length);
+
+            // First try topping up an existing partial stack of the same item
             for (int i = 0; i < limit; i++)
             {
                 object? slotObj = inv.GetValue(i);
-                if (slotObj == null)
+                if (slotObj == null) continue;
+                int existingType = (int)(s_itemTypeField?.GetValue(slotObj) ?? 0);
+                if (existingType != itemId) continue;
+                int curStack = (int)(s_itemStackField?.GetValue(slotObj) ?? 0);
+                int maxStk = Math.Max(1, (int)(s_itemMaxStackField?.GetValue(slotObj) ?? 1));
+                if (maxStk > 1 && curStack < maxStk)
                 {
-                    slotObj = Activator.CreateInstance(s_itemType);
-                    if (slotObj == null) continue;
-                    inv.SetValue(slotObj, i);
-                }
-                bool isAir = s_itemIsAirProp != null
-                    ? (bool)(s_itemIsAirProp.GetValue(slotObj) ?? false)
-                    : ((int)(s_itemTypeField?.GetValue(slotObj) ?? 0) <= 0);
-                if (isAir)
-                {
+                    int newStack = Math.Clamp(curStack + desiredStack, 1, maxStk);
+                    s_itemStackField?.SetValue(slotObj, newStack);
                     targetSlot = i;
                     targetItem = slotObj;
+                    stackedIntoExisting = true;
                     break;
+                }
+            }
+
+            // Otherwise find first empty slot in main inventory + hotbar (0..49)
+            if (targetItem == null)
+            {
+                for (int i = 0; i < limit; i++)
+                {
+                    object? slotObj = inv.GetValue(i);
+                    if (slotObj == null)
+                    {
+                        slotObj = Activator.CreateInstance(s_itemType);
+                        if (slotObj == null) continue;
+                        inv.SetValue(slotObj, i);
+                    }
+                    bool isAir = s_itemIsAirProp != null
+                        ? (bool)(s_itemIsAirProp.GetValue(slotObj) ?? false)
+                        : ((int)(s_itemTypeField?.GetValue(slotObj) ?? 0) <= 0);
+                    if (isAir)
+                    {
+                        targetSlot = i;
+                        targetItem = slotObj;
+                        break;
+                    }
                 }
             }
 
@@ -2210,25 +3094,25 @@ public static class IosDebugMenu
                 return;
             }
 
-            InvokeWithDefaults(s_itemSetDefaultsMethod, targetItem, itemId);
-
-            int maxStack = Math.Max(1, (int)(s_itemMaxStackField?.GetValue(targetItem) ?? 1));
-            int finalStack = Math.Clamp(desiredStack, 1, maxStack);
-            s_itemStackField?.SetValue(targetItem, finalStack);
+            int finalStack;
+            if (!stackedIntoExisting)
+            {
+                InvokeWithDefaults(s_itemSetDefaultsMethod, targetItem, itemId);
+                int maxStack = Math.Max(1, (int)(s_itemMaxStackField?.GetValue(targetItem) ?? 1));
+                finalStack = Math.Clamp(desiredStack, 1, maxStack);
+                s_itemStackField?.SetValue(targetItem, finalStack);
+            }
+            else
+            {
+                finalStack = (int)(s_itemStackField?.GetValue(targetItem) ?? desiredStack);
+            }
 
             if (targetSlot == 58 && inv.Length > 58)
             {
                 inv.SetValue(targetItem, 58);
             }
 
-            // Sync slot to server when in Multiplayer
-            if (IsMultiplayer() && s_netSendDataMethod != null)
-            {
-                int myPlayer = (int)(s_mainMyPlayerField?.GetValue(null) ?? 0);
-                int prefix = Convert.ToInt32(s_itemPrefixField?.GetValue(targetItem) ?? 0);
-                InvokeWithDefaults(s_netSendDataMethod, null, 5, -1, -1, null, myPlayer, (float)targetSlot, (float)prefix);
-            }
-
+            SyncInventorySlotIfMp(targetSlot, targetItem);
             PlayGrabSound();
             string itemName = (s_langGetItemNameMethod?.Invoke(null, new object[] { itemId }) as string) ?? $"Item #{itemId}";
             SetToast($"Spawned {itemName} x{finalStack} (slot {targetSlot})");
@@ -2239,9 +3123,77 @@ public static class IosDebugMenu
         }
     }
 
+    private static void ReforgeHeldItemBest()
+    {
+        try
+        {
+            object? player = s_mainLocalPlayerProp?.GetValue(null);
+            if (player == null || s_itemPrefixMethod == null) return;
+            object? held = s_plHeldItemProp?.GetValue(player);
+            if (held == null || (int)(s_itemTypeField?.GetValue(held) ?? 0) <= 0)
+            {
+                SetToast("Hold an item to reforge");
+                return;
+            }
+
+            // Try top prefixes: Legendary(81), Mythical(83), Unreal(82), Godly(59), Ruthless(57), Warding(65), Menacing(69), random(-2)
+            int[] candidates = { 81, 83, 82, 59, 57, 65, 69, -2 };
+            bool applied = false;
+            foreach (int pfx in candidates)
+            {
+                object? ok = InvokeWithDefaults(s_itemPrefixMethod, held, pfx);
+                if (ok is bool b && b)
+                {
+                    applied = true;
+                    break;
+                }
+            }
+
+            if (!applied)
+            {
+                SetToast("Held item cannot take a prefix");
+                return;
+            }
+
+            int slot = (int)(s_plSelectedItemField?.GetValue(player) ?? 0);
+            SyncInventorySlotIfMp(slot, held);
+            PlayGrabSound();
+            SetToast("Reforged held item!");
+        }
+        catch (Exception ex)
+        {
+            SetToast($"Reforge failed: {ex.Message}");
+        }
+    }
+
+    private static void MaxStackHeldItem()
+    {
+        try
+        {
+            object? player = s_mainLocalPlayerProp?.GetValue(null);
+            if (player == null) return;
+            object? held = s_plHeldItemProp?.GetValue(player);
+            if (held == null || (int)(s_itemTypeField?.GetValue(held) ?? 0) <= 0)
+            {
+                SetToast("Hold an item first");
+                return;
+            }
+
+            int maxStack = Math.Max(1, (int)(s_itemMaxStackField?.GetValue(held) ?? 1));
+            s_itemStackField?.SetValue(held, maxStack);
+            int slot = (int)(s_plSelectedItemField?.GetValue(player) ?? 0);
+            SyncInventorySlotIfMp(slot, held);
+            PlayGrabSound();
+            SetToast($"Set held stack -> {maxStack}");
+        }
+        catch (Exception ex)
+        {
+            SetToast($"Max stack failed: {ex.Message}");
+        }
+    }
+
     private static void HealPlayer()
     {
-        if (IsMultiplayer()) return;
         object? player = s_mainLocalPlayerProp?.GetValue(null);
         if (player == null) return;
         if (s_plStatLifeField != null && s_plStatLifeMax2Field != null)
@@ -2251,14 +3203,12 @@ public static class IosDebugMenu
         SetToast("Restored full Health & Mana");
     }
 
-    private static void ClearPlayerDebuffs()
+    private static int ClearPlayerDebuffsSilent(object player)
     {
-        if (IsMultiplayer()) return;
-        object? player = s_mainLocalPlayerProp?.GetValue(null);
-        if (player == null || s_plDelBuffMethod == null) return;
+        if (s_plDelBuffMethod == null) return 0;
         int[]? buffTypes = s_plBuffTypeField?.GetValue(player) as int[];
         bool[]? debuffs = s_mainDebuffArrayField?.GetValue(null) as bool[];
-        if (buffTypes == null || debuffs == null) return;
+        if (buffTypes == null || debuffs == null) return 0;
 
         int removed = 0;
         for (int i = buffTypes.Length - 1; i >= 0; i--)
@@ -2270,12 +3220,19 @@ public static class IosDebugMenu
                 removed++;
             }
         }
+        return removed;
+    }
+
+    private static void ClearPlayerDebuffs()
+    {
+        object? player = s_mainLocalPlayerProp?.GetValue(null);
+        if (player == null) return;
+        int removed = ClearPlayerDebuffsSilent(player);
         SetToast($"Cleared {removed} debuff(s)");
     }
 
     private static void ClearAllPlayerBuffs()
     {
-        if (IsMultiplayer()) return;
         object? player = s_mainLocalPlayerProp?.GetValue(null);
         if (player == null || s_plDelBuffMethod == null) return;
         int[]? buffTypes = s_plBuffTypeField?.GetValue(player) as int[];
@@ -2295,18 +3252,37 @@ public static class IosDebugMenu
 
     private static void ApplyPlayerBuff(BuffEntry entry)
     {
-        if (IsMultiplayer()) return;
         object? player = s_mainLocalPlayerProp?.GetValue(null);
         if (player == null || s_plAddBuffMethod == null) return;
-        InvokeWithDefaults(s_plAddBuffMethod, player, entry.Id, 30 * 60 * 60);
-        SetToast($"Applied {entry.Name} (30m)");
+        int ticks = s_buffDurationMode switch
+        {
+            0 => 5 * 60 * 60,
+            1 => 30 * 60 * 60,
+            _ => 10 * 60 * 60 * 60,
+        };
+        string durText = s_buffDurationMode switch { 0 => "5m", 1 => "30m", _ => "10h" };
+        InvokeWithDefaults(s_plAddBuffMethod, player, entry.Id, ticks);
+        SetToast($"Applied {entry.Name} ({durText})");
+    }
+
+    private static void TeleportPlayerTo(object player, float worldX, float worldY, string toast)
+    {
+        if (s_plTeleportMethod == null || s_vec2Ctor == null) return;
+        object dest = s_vec2Ctor.Invoke(new object[] { worldX, worldY });
+        InvokeWithDefaults(s_plTeleportMethod, player, dest, 1, 0);
+
+        if (IsMultiplayer() && s_netSendDataMethod != null)
+        {
+            int myPlayer = (int)(s_mainMyPlayerField?.GetValue(null) ?? 0);
+            InvokeWithDefaults(s_netSendDataMethod, null, 65, -1, -1, null, 0, (float)myPlayer, worldX, worldY, 1);
+        }
+        SetToast(toast);
     }
 
     private static void TeleportToSpawn()
     {
-        if (IsMultiplayer()) return;
         object? player = s_mainLocalPlayerProp?.GetValue(null);
-        if (player == null || s_plTeleportMethod == null || s_vec2Ctor == null) return;
+        if (player == null) return;
 
         int sx = (int)(s_plSpawnXField?.GetValue(player) ?? -1);
         int sy = (int)(s_plSpawnYField?.GetValue(player) ?? -1);
@@ -2315,51 +3291,70 @@ public static class IosDebugMenu
             sx = (int)(s_mainSpawnTileXField?.GetValue(null) ?? 0);
             sy = (int)(s_mainSpawnTileYField?.GetValue(null) ?? 0);
         }
-        object pos = s_vec2Ctor.Invoke(new object[] { sx * 16f, (sy - 3) * 16f });
-        InvokeWithDefaults(s_plTeleportMethod, player, pos, 1, 0);
-        SetToast($"Teleported to Spawn ({sx}, {sy})");
+        TeleportPlayerTo(player, sx * 16f, (sy - 3) * 16f, $"Teleported to Spawn ({sx}, {sy})");
+    }
+
+    private static void TeleportToLastDeath()
+    {
+        object? player = s_mainLocalPlayerProp?.GetValue(null);
+        if (player == null || s_plLastDeathPosField == null || s_vec2XField == null || s_vec2YField == null) return;
+
+        bool hasDeath = s_plShowLastDeathField == null || (bool)(s_plShowLastDeathField.GetValue(player) ?? false);
+        object? deathPos = s_plLastDeathPosField.GetValue(player);
+        if (!hasDeath || deathPos == null)
+        {
+            SetToast("No last death location recorded");
+            return;
+        }
+        float dx = Convert.ToSingle(s_vec2XField.GetValue(deathPos));
+        float dy = Convert.ToSingle(s_vec2YField.GetValue(deathPos));
+        if (dx <= 0f && dy <= 0f)
+        {
+            SetToast("No last death location recorded");
+            return;
+        }
+        TeleportPlayerTo(player, dx, dy, "Teleported to Last Death");
     }
 
     private static void ArmClickTeleport()
     {
-        if (IsMultiplayer()) return;
         s_pendingCursorTeleport = true;
         s_visible = false;
         s_searchFocused = false;
+        s_searchSelectAll = false;
         s_dragging = false;
+        s_resizing = false;
         SetToast("Click-Teleport armed");
+    }
+
+    private static (float x, float y) GetCursorWorldCoords()
+    {
+        object? mouseWorld = s_mainMouseWorldProp?.GetValue(null);
+        if (mouseWorld != null && s_vec2XField != null && s_vec2YField != null)
+        {
+            return (Convert.ToSingle(s_vec2XField.GetValue(mouseWorld)), Convert.ToSingle(s_vec2YField.GetValue(mouseWorld)));
+        }
+
+        object? screenPos = s_mainScreenPosField?.GetValue(null);
+        if (screenPos != null && s_vec2XField != null && s_vec2YField != null)
+        {
+            float spX = Convert.ToSingle(s_vec2XField.GetValue(screenPos));
+            float spY = Convert.ToSingle(s_vec2YField.GetValue(screenPos));
+            return (spX + GetRawMouseX(), spY + GetRawMouseY());
+        }
+        return (0f, 0f);
     }
 
     private static void ExecuteTeleportToCursor()
     {
-        if (IsMultiplayer()) return;
         object? player = s_mainLocalPlayerProp?.GetValue(null);
-        if (player == null || s_plTeleportMethod == null || s_vec2Ctor == null ||
-            s_vec2XField == null || s_vec2YField == null) return;
-
-        object? mouseWorld = s_mainMouseWorldProp?.GetValue(null);
-        object dest;
-        if (mouseWorld != null)
-        {
-            float wx = Convert.ToSingle(s_vec2XField.GetValue(mouseWorld));
-            float wy = Convert.ToSingle(s_vec2YField.GetValue(mouseWorld));
-            dest = s_vec2Ctor.Invoke(new object[] { wx - 10f, wy - 21f });
-        }
-        else
-        {
-            object? screenPos = s_mainScreenPosField?.GetValue(null);
-            if (screenPos == null) return;
-            float spX = Convert.ToSingle(s_vec2XField.GetValue(screenPos));
-            float spY = Convert.ToSingle(s_vec2YField.GetValue(screenPos));
-            dest = s_vec2Ctor.Invoke(new object[] { spX + GetRawMouseX() - 10f, spY + GetRawMouseY() - 21f });
-        }
-        InvokeWithDefaults(s_plTeleportMethod, player, dest, 1, 0);
-        SetToast("Teleported to Cursor");
+        if (player == null) return;
+        (float wx, float wy) = GetCursorWorldCoords();
+        TeleportPlayerTo(player, wx - 10f, wy - 21f, "Teleported to Cursor");
     }
 
     private static void RevealFullMap()
     {
-        if (IsMultiplayer()) return;
         try
         {
             object? map = s_mainMapField?.GetValue(null);
@@ -2401,7 +3396,6 @@ public static class IosDebugMenu
 
     private static void SetWorldTime(bool dayTime, double time, string label)
     {
-        if (IsMultiplayer()) return;
         s_mainDayTimeField?.SetValue(null, dayTime);
         s_mainTimeField?.SetValue(null, time);
         if (s_freezeTime)
@@ -2421,7 +3415,6 @@ public static class IosDebugMenu
 
     private static void ToggleRain()
     {
-        if (IsMultiplayer()) return;
         bool raining = (bool)(s_mainRainingField?.GetValue(null) ?? false);
         if (raining)
         {
@@ -2437,7 +3430,6 @@ public static class IosDebugMenu
 
     private static void ToggleSandstorm()
     {
-        if (IsMultiplayer()) return;
         if (GetSandstormHappening())
         {
             s_sandStopMethod?.Invoke(null, null);
@@ -2450,9 +3442,22 @@ public static class IosDebugMenu
         }
     }
 
+    private static void ToggleSlimeRain(bool active)
+    {
+        if (active)
+        {
+            InvokeWithDefaults(s_mainStopSlimeRainMethod, null, true);
+            SetToast("Slime Rain stopped");
+        }
+        else
+        {
+            InvokeWithDefaults(s_mainStartSlimeRainMethod, null, true);
+            SetToast("Slime Rain started");
+        }
+    }
+
     private static void ClearWeather()
     {
-        if (IsMultiplayer()) return;
         s_mainStopRainMethod?.Invoke(null, null);
         s_sandStopMethod?.Invoke(null, null);
         SetToast("Weather cleared");
@@ -2460,7 +3465,6 @@ public static class IosDebugMenu
 
     private static void ButcherHostileNpcs()
     {
-        if (IsMultiplayer()) return;
         Array? npcs = s_mainNpcArrayField?.GetValue(null) as Array;
         if (npcs == null) return;
 
@@ -2491,7 +3495,6 @@ public static class IosDebugMenu
 
     private static void ClearAllProjectiles()
     {
-        if (IsMultiplayer()) return;
         Array? projs = s_mainProjArrayField?.GetValue(null) as Array;
         if (projs == null) return;
 
@@ -2510,7 +3513,6 @@ public static class IosDebugMenu
 
     private static void ClearDroppedItems()
     {
-        if (IsMultiplayer()) return;
         Array? items = s_mainItemArrayField?.GetValue(null) as Array;
         if (items == null) return;
 
@@ -2537,23 +3539,36 @@ public static class IosDebugMenu
         SetToast($"Cleared {cleared} dropped item(s)");
     }
 
-    private static void SpawnNpc(NpcEntry entry)
+    private static void SpawnNpc(NpcEntry entry, int count, bool atCursor)
     {
-        if (IsMultiplayer()) return;
         object? player = s_mainLocalPlayerProp?.GetValue(null);
         if (player == null || s_npcNewNpcMethod == null || s_plCenterProp == null ||
             s_vec2XField == null || s_vec2YField == null) return;
 
-        object? center = s_plCenterProp.GetValue(player);
-        if (center == null) return;
+        int baseX, baseY;
+        if (atCursor)
+        {
+            (float wx, float wy) = GetCursorWorldCoords();
+            baseX = (int)wx;
+            baseY = (int)wy;
+        }
+        else
+        {
+            object? center = s_plCenterProp.GetValue(player);
+            if (center == null) return;
+            baseX = (int)Convert.ToSingle(s_vec2XField.GetValue(center)) + 160;
+            baseY = (int)Convert.ToSingle(s_vec2YField.GetValue(center)) - 40;
+        }
 
-        int sx = (int)Convert.ToSingle(s_vec2XField.GetValue(center)) + 160;
-        int sy = (int)Convert.ToSingle(s_vec2YField.GetValue(center)) - 40;
         object? source = s_plGetSourceMiscMethod?.Invoke(player, new object[] { "IosDebugMenu" })
             ?? s_entityNaturalSourceMethod?.Invoke(null, null);
 
-        InvokeWithDefaults(s_npcNewNpcMethod, null, source, sx, sy, entry.Id);
-        SetToast($"Spawned NPC: {entry.Name}");
+        for (int i = 0; i < count; i++)
+        {
+            int jitter = count > 1 ? (i - count / 2) * 28 : 0;
+            InvokeWithDefaults(s_npcNewNpcMethod, null, source, baseX + jitter, baseY, entry.Id);
+        }
+        SetToast($"Spawned {entry.Name} x{count}");
     }
 
     private static void PlayGrabSound()
@@ -2570,8 +3585,148 @@ public static class IosDebugMenu
     }
 
     // =========================================================================
-    // ImGui-Style Drawing Primitives & Input Helpers
+    // Text Input (Ctrl+A, Delete, Backspace, Ctrl+Backspace, Ctrl+U) & Drawing
     // =========================================================================
+    private static string GetActiveSearchText()
+    {
+        return s_tab switch
+        {
+            DebugTab.Items => s_itemSearch,
+            DebugTab.Npcs => s_npcSearch,
+            DebugTab.Buffs => s_buffSearch,
+            _ => string.Empty,
+        };
+    }
+
+    private static void SetActiveSearchText(string value)
+    {
+        switch (s_tab)
+        {
+            case DebugTab.Items:
+                if (s_itemSearch != value) { s_itemSearch = value; s_itemScroll = 0; }
+                break;
+            case DebugTab.Npcs:
+                if (s_npcSearch != value) { s_npcSearch = value; s_npcScroll = 0; }
+                break;
+            case DebugTab.Buffs:
+                if (s_buffSearch != value) { s_buffSearch = value; s_buffScroll = 0; }
+                break;
+        }
+    }
+
+    private static string DeleteLastWord(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return string.Empty;
+        int idx = s.Length - 1;
+        while (idx >= 0 && char.IsWhiteSpace(s[idx])) idx--;
+        while (idx >= 0 && !char.IsWhiteSpace(s[idx])) idx--;
+        return idx < 0 ? string.Empty : s[..(idx + 1)];
+    }
+
+    private static void UpdateSearchTextInput()
+    {
+        bool enterDown = IsKeyDown(s_keyEnter);
+        bool ctrl = IsCtrlOrCmdDown();
+        bool aDown = IsKeyDown(s_keyA);
+        bool uDown = IsKeyDown(s_keyU);
+        bool backDown = IsKeyDown(s_keyBack);
+        bool delDown = IsKeyDown(s_keyDelete);
+
+        bool justEnter = enterDown && !s_prevEnterDown;
+        bool justA = aDown && !s_prevADown;
+        bool justU = uDown && !s_prevUDown;
+        bool justBack = backDown && !s_prevBackDown;
+        bool justDel = delDown && !s_prevDeleteDown;
+
+        s_prevEnterDown = enterDown;
+        s_prevADown = aDown;
+        s_prevUDown = uDown;
+        s_prevBackDown = backDown;
+        s_prevDeleteDown = delDown;
+
+        if (!s_searchFocused) return;
+
+        if (justEnter)
+        {
+            s_searchFocused = false;
+            s_searchSelectAll = false;
+            return;
+        }
+
+        if (s_mainGetInputTextMethod == null) return;
+
+        if (s_piWritingTextProp != null) s_piWritingTextProp.SetValue(null, true);
+        else s_piWritingTextField?.SetValue(null, true);
+
+        object? mainInst = s_mainInstanceField?.GetValue(null);
+        if (mainInst != null) s_mainHandleImeMethod?.Invoke(mainInst, null);
+
+        string current = GetActiveSearchText();
+
+        // Ctrl+A / Cmd+A -> Select All
+        if (ctrl && justA)
+        {
+            s_searchSelectAll = current.Length > 0;
+            // Drain Terraria's text buffer so 'a' doesn't get appended
+            InvokeWithDefaults(s_mainGetInputTextMethod, null, string.Empty);
+            return;
+        }
+
+        // Ctrl+U -> Clear entire box
+        if (ctrl && justU)
+        {
+            SetActiveSearchText(string.Empty);
+            s_searchSelectAll = false;
+            InvokeWithDefaults(s_mainGetInputTextMethod, null, string.Empty);
+            return;
+        }
+
+        // Ctrl+Backspace -> Delete previous word
+        if (ctrl && justBack)
+        {
+            SetActiveSearchText(s_searchSelectAll ? string.Empty : DeleteLastWord(current));
+            s_searchSelectAll = false;
+            InvokeWithDefaults(s_mainGetInputTextMethod, null, string.Empty);
+            return;
+        }
+
+        // Backspace or Delete while everything is selected -> Clear immediately
+        if (s_searchSelectAll && (justBack || justDel))
+        {
+            SetActiveSearchText(string.Empty);
+            s_searchSelectAll = false;
+            InvokeWithDefaults(s_mainGetInputTextMethod, null, string.Empty);
+            return;
+        }
+
+        string updated = (InvokeWithDefaults(s_mainGetInputTextMethod, null, current) as string) ?? current;
+
+        if (s_searchSelectAll)
+        {
+            if (updated.Length < current.Length)
+            {
+                // Backspace came through TextInput buffer -> clear entire selection
+                SetActiveSearchText(string.Empty);
+                s_searchSelectAll = false;
+            }
+            else if (updated.Length > current.Length && updated.StartsWith(current, StringComparison.Ordinal))
+            {
+                // User typed or pasted new text -> replace selection with the newly typed/pasted delta
+                SetActiveSearchText(updated[current.Length..]);
+                s_searchSelectAll = false;
+            }
+            else if (updated != current)
+            {
+                SetActiveSearchText(updated);
+                s_searchSelectAll = false;
+            }
+        }
+        else if (updated != current)
+        {
+            SetActiveSearchText(updated);
+        }
+    }
+
     private static int GetRawMouseX()
     {
         if (s_piMouseXProp != null) return (int)(s_piMouseXProp.GetValue(null) ?? 0);
@@ -2596,7 +3751,6 @@ public static class IosDebugMenu
 
     private static (int x, int y) GetUiMouseInDraw()
     {
-        // Inside PostDrawInterface, PlayerInput.SetZoom_UI() has already divided Main.mouseX/Y by UIScale.
         if (s_mainMouseXField != null && s_mainMouseYField != null)
         {
             s_lastDrawMx = (int)(s_mainMouseXField.GetValue(null) ?? 0);
@@ -2646,60 +3800,6 @@ public static class IosDebugMenu
         return delta;
     }
 
-    private static void UpdateSearchTextInput()
-    {
-        bool enterDown = IsKeyDown(s_keyEnter);
-        if (!s_searchFocused)
-        {
-            s_prevEnterDown = enterDown;
-            return;
-        }
-
-        if (enterDown && !s_prevEnterDown)
-        {
-            s_searchFocused = false;
-            s_prevEnterDown = enterDown;
-            return;
-        }
-        s_prevEnterDown = enterDown;
-
-        if (s_mainGetInputTextMethod == null) return;
-
-        if (s_piWritingTextProp != null) s_piWritingTextProp.SetValue(null, true);
-        else s_piWritingTextField?.SetValue(null, true);
-
-        object? mainInst = s_mainInstanceField?.GetValue(null);
-        if (mainInst != null) s_mainHandleImeMethod?.Invoke(mainInst, null);
-
-        if (s_tab == DebugTab.Items)
-        {
-            string updated = (InvokeWithDefaults(s_mainGetInputTextMethod, null, s_itemSearch) as string) ?? s_itemSearch;
-            if (updated != s_itemSearch)
-            {
-                s_itemSearch = updated;
-                s_itemScroll = 0;
-            }
-        }
-        else if (s_tab == DebugTab.Npcs)
-        {
-            string updated = (InvokeWithDefaults(s_mainGetInputTextMethod, null, s_npcSearch) as string) ?? s_npcSearch;
-            if (updated != s_npcSearch)
-            {
-                s_npcSearch = updated;
-                s_npcScroll = 0;
-            }
-        }
-        else if (s_tab == DebugTab.Buffs)
-        {
-            string updated = (InvokeWithDefaults(s_mainGetInputTextMethod, null, s_buffSearch) as string) ?? s_buffSearch;
-            if (updated != s_buffSearch)
-            {
-                s_buffSearch = updated;
-                s_buffScroll = 0;
-            }
-        }
-    }
-
     private static void DrawSearchBox(
         object sb,
         int x,
@@ -2710,12 +3810,21 @@ public static class IosDebugMenu
         string placeholder,
         int mx,
         int my,
-        bool justLeft)
+        bool justLeft,
+        bool justRight,
+        Action onClear)
     {
         bool hover = mx >= x && mx <= x + w && my >= y && my <= y + h;
         if (justLeft)
         {
             s_searchFocused = hover;
+            if (!hover) s_searchSelectAll = false;
+        }
+        else if (justRight && hover)
+        {
+            onClear();
+            s_searchFocused = true;
+            s_searchSelectAll = false;
         }
 
         DrawFilledRect(sb, x, y, w, h, ColInputBg);
@@ -2723,12 +3832,25 @@ public static class IosDebugMenu
 
         bool empty = string.IsNullOrEmpty(text);
         string shown = empty && !s_searchFocused ? placeholder : text;
-        if (s_searchFocused && (Environment.TickCount64 / 450) % 2 == 0)
+        string displayText = Truncate(shown, Math.Max(16, (w - 16) / 8));
+
+        // Visual selection highlight when Ctrl+A is active
+        if (s_searchFocused && s_searchSelectAll && !empty)
         {
-            shown += "|";
+            object? font = GetMouseFont();
+            float selW = font != null && s_measureTextWidthFn != null
+                ? s_measureTextWidthFn(font, displayText) * 0.78f
+                : displayText.Length * 7.5f;
+            int boxW = Math.Clamp((int)MathF.Ceiling(selW) + 4, 8, Math.Max(8, w - 12));
+            DrawFilledRect(sb, x + 6, y + 3, boxW, h - 6, ColSelectBg);
+        }
+
+        if (s_searchFocused && !s_searchSelectAll && (Environment.TickCount64 / 450) % 2 == 0)
+        {
+            displayText += "|";
         }
         uint col = empty && !s_searchFocused ? ColMuted : ColText;
-        DrawText(sb, Truncate(shown, 46), x + 8, y + 4, col, 0.78f);
+        DrawText(sb, displayText, x + 8, y + 4, col, 0.78f);
     }
 
     private static int DrawTabButton(
@@ -2752,8 +3874,7 @@ public static class IosDebugMenu
 
         if (hover && justLeft)
         {
-            s_tab = tab;
-            s_searchFocused = false;
+            SwitchTab(tab);
         }
         return w;
     }
@@ -2795,19 +3916,47 @@ public static class IosDebugMenu
         uint bg = active ? ColActiveGreen : (hover ? ColBtnHover : ColBtn);
         DrawFilledRect(sb, x, y, w, h, bg);
         DrawBorder(sb, x, y, w, h, active ? ColSpBadge : ColBorder);
-        DrawTextCentered(sb, label, x, y, w, h, ColText, 0.78f);
+        DrawTextCentered(sb, label, x, y, w, h, ColText, 0.76f);
         return hover && justLeft;
     }
 
-    private static void DrawScrollbar(object sb, int x, int y, int w, int h, int scroll, int visible, int total)
+    private static int DrawInteractiveScrollbar(
+        object sb,
+        int x,
+        int y,
+        int w,
+        int h,
+        int scroll,
+        int visible,
+        int total,
+        int mx,
+        int my,
+        bool leftDown,
+        bool justLeft)
     {
-        DrawFilledRect(sb, x, y, w, h, Rgba(20, 22, 28, 200));
-        if (total <= visible || total <= 0) return;
+        DrawFilledRect(sb, x, y, w, h, Rgba(20, 22, 28, 220));
+        if (total <= visible || total <= 0) return 0;
 
-        int thumbH = Math.Max(18, (int)((double)visible / total * h));
         int maxScroll = Math.Max(1, total - visible);
-        int thumbY = y + (int)((double)scroll / maxScroll * (h - thumbH));
-        DrawFilledRect(sb, x + 1, thumbY, w - 2, thumbH, ColAccent);
+        int thumbH = Math.Max(22, (int)((double)visible / total * h));
+        int trackSpan = Math.Max(1, h - thumbH);
+
+        bool hoverTrack = mx >= x - 2 && mx <= x + w + 2 && my >= y && my <= y + h;
+        if (justLeft && hoverTrack)
+        {
+            s_draggingScroll = true;
+        }
+
+        if (s_draggingScroll && leftDown)
+        {
+            double frac = Math.Clamp((double)(my - y - thumbH * 0.5) / trackSpan, 0.0, 1.0);
+            scroll = (int)Math.Round(frac * maxScroll);
+        }
+
+        scroll = Math.Clamp(scroll, 0, maxScroll);
+        int thumbY = y + (int)((double)scroll / maxScroll * trackSpan);
+        DrawFilledRect(sb, x + 1, thumbY, w - 2, thumbH, (hoverTrack || s_draggingScroll) ? ColAccent : ColAccentDim);
+        return scroll;
     }
 
     private static void DrawItemIcon(object sb, int itemId, int x, int y, int boxSize)
@@ -2873,6 +4022,41 @@ public static class IosDebugMenu
         s_drawTexSrcDestFn(sb, tex, dx, dy, dw, dh, srcX, srcY, srcW, srcH, 0xFFFFFFFFu);
     }
 
+    private static void DrawBuffIcon(object sb, int buffId, int x, int y, int boxSize)
+    {
+        if (s_drawTexSrcDestFn == null || s_buffTexArrayField == null) return;
+
+        Array? buffAssets = s_buffTexArrayField.GetValue(null) as Array;
+        if (buffAssets == null || buffId <= 0 || buffId >= buffAssets.Length) return;
+
+        object? asset = buffAssets.GetValue(buffId);
+        if (asset == null) return;
+
+        bool loaded = (bool)(s_buffAssetIsLoadedProp?.GetValue(asset) ?? false);
+        if (!loaded)
+        {
+            object? mainInst = s_mainInstanceField?.GetValue(null);
+            if (mainInst != null) s_mainLoadBuffMethod?.Invoke(mainInst, new object[] { buffId });
+            loaded = (bool)(s_buffAssetIsLoadedProp?.GetValue(asset) ?? false);
+            if (!loaded) return;
+        }
+
+        object? tex = s_buffAssetValueProp?.GetValue(asset);
+        if (tex == null) return;
+
+        int srcW = (int)(s_texWProp?.GetValue(tex) ?? 0);
+        int srcH = (int)(s_texHProp?.GetValue(tex) ?? 0);
+        if (srcW <= 0 || srcH <= 0) return;
+
+        float fit = Math.Min((float)boxSize / srcW, (float)boxSize / srcH);
+        int dw = Math.Max(1, (int)MathF.Round(srcW * fit));
+        int dh = Math.Max(1, (int)MathF.Round(srcH * fit));
+        int dx = x + (boxSize - dw) / 2;
+        int dy = y + (boxSize - dh) / 2;
+
+        s_drawTexSrcDestFn(sb, tex, dx, dy, dw, dh, 0, 0, srcW, srcH, 0xFFFFFFFFu);
+    }
+
     private static void DrawFilledRect(object sb, int x, int y, int w, int h, uint packedColor)
     {
         if (w <= 0 || h <= 0 || s_drawRectFn == null || GetMagicPixelObject() == null) return;
@@ -2917,7 +4101,7 @@ public static class IosDebugMenu
     private static string Truncate(string s, int maxChars)
     {
         if (s.Length <= maxChars) return s;
-        return string.Concat(s.AsSpan(0, maxChars - 3), "...");
+        return string.Concat(s.AsSpan(0, Math.Max(1, maxChars - 3)), "...");
     }
 
     private static void SetToast(string msg)
