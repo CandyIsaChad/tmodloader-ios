@@ -8,7 +8,7 @@ using System.Reflection;
 namespace ManagedProbe;
 
 /// <summary>
-/// In-game ImGui-style debug/mod menu toggled with the Insert key (SDL_SCANCODE_INSERT).
+/// In-game ImGui-style debug/mod menu toggled with the F10 key (SDL_SCANCODE_F10).
 /// Rendered directly in Terraria's SpriteBatch so it works seamlessly with the WiFi KBM bridge,
 /// USB/Bluetooth KBM, and touch input.
 ///
@@ -77,7 +77,7 @@ public static class IosDebugMenu
     private static bool s_installed;
     private static bool s_visible;
     private static DebugTab s_tab = DebugTab.Items;
-    private static bool s_prevInsertDown;
+    private static bool s_prevToggleDown;
     private static bool s_prevEscapeDown;
     private static bool s_prevEnterDown;
     private static bool s_prevMouseLeft;
@@ -86,6 +86,8 @@ public static class IosDebugMenu
     // Window geometry (UI coordinates)
     private static int s_winX = -1;
     private static int s_winY = -1;
+    private static int s_lastDrawMx = -1;
+    private static int s_lastDrawMy = -1;
     private const int WinW = 640;
     private const int WinH = 470;
     private const int TitleH = 30;
@@ -116,12 +118,14 @@ public static class IosDebugMenu
     private static double s_frozenTime;
     private static bool s_frozenDayTime = true;
     private static int s_speedMult = 1; // 1, 2, 3
+    private static bool s_pendingCursorTeleport;
 
     // Status toast
     private static string s_statusText = string.Empty;
     private static long s_statusExpireTickMs;
 
     // Catalogs (built lazily in-world, cleared on ModLoader.Unload)
+    private static readonly Dictionary<object, string> s_modNameCache = new();
     private static List<ItemEntry>? s_allItems;
     private static List<ItemEntry>? s_filteredItems;
     private static string s_lastItemQueryKey = string.Empty;
@@ -145,6 +149,7 @@ public static class IosDebugMenu
     private static Type? s_itemType;
     private static Type? s_npcType;
     private static Type? s_projType;
+    private static Type? s_entityType;
     private static Type? s_langType;
     private static Type? s_netMessageType;
     private static Type? s_playerInputType;
@@ -152,6 +157,7 @@ public static class IosDebugMenu
     private static Type? s_npcLoaderType;
     private static Type? s_buffLoaderType;
     private static Type? s_contentSamplesType;
+    private static Type? s_npcIdSetsType;
     private static Type? s_sandstormType;
     private static Type? s_soundEngineType;
     private static Type? s_soundIdType;
@@ -164,6 +170,8 @@ public static class IosDebugMenu
     private static FieldInfo? s_mainMyPlayerField;
     private static PropertyInfo? s_mainLocalPlayerProp;
     private static FieldInfo? s_mainMouseItemField;
+    private static FieldInfo? s_mainMouseXField;
+    private static FieldInfo? s_mainMouseYField;
     private static FieldInfo? s_mainMouseLeftField;
     private static FieldInfo? s_mainMouseRightField;
     private static FieldInfo? s_mainMouseLeftRelField;
@@ -177,8 +185,6 @@ public static class IosDebugMenu
     private static FieldInfo? s_mainTimeField;
     private static FieldInfo? s_mainDayTimeField;
     private static FieldInfo? s_mainRainingField;
-    private static FieldInfo? s_mainRainTimeField;
-    private static FieldInfo? s_mainMaxRainingField;
     private static FieldInfo? s_mainNpcArrayField;
     private static FieldInfo? s_mainProjArrayField;
     private static FieldInfo? s_mainItemArrayField;
@@ -188,6 +194,7 @@ public static class IosDebugMenu
     private static FieldInfo? s_mainMaxTilesXField;
     private static FieldInfo? s_mainMaxTilesYField;
     private static FieldInfo? s_mainRefreshMapField;
+    private static FieldInfo? s_mainUpdateMapField;
     private static FieldInfo? s_mainSpawnTileXField;
     private static FieldInfo? s_mainSpawnTileYField;
     private static FieldInfo? s_mainScreenPosField;
@@ -199,7 +206,13 @@ public static class IosDebugMenu
     private static MethodInfo? s_mainStartRainMethod;
     private static MethodInfo? s_mainStopRainMethod;
 
-    // PlayerInput
+    // PlayerInput / MouseState
+    private static FieldInfo? s_piMouseInfoField;
+    private static PropertyInfo? s_piMouseInfoProp;
+    private static PropertyInfo? s_msXProp;
+    private static PropertyInfo? s_msYProp;
+    private static FieldInfo? s_msXField;
+    private static FieldInfo? s_msYField;
     private static FieldInfo? s_piMouseXField;
     private static PropertyInfo? s_piMouseXProp;
     private static FieldInfo? s_piMouseYField;
@@ -210,17 +223,27 @@ public static class IosDebugMenu
     private static PropertyInfo? s_piWritingTextProp;
     private static MethodInfo? s_piLockScrollMethod;
 
-    // Assets / Textures / Fonts
+    // Type-matched Assets / Textures / Fonts
     private static FieldInfo? s_magicPixelField;
     private static FieldInfo? s_itemTexArrayField;
     private static FieldInfo? s_mouseTextFontField;
-    private static PropertyInfo? s_assetValueProp;
-    private static PropertyInfo? s_assetIsLoadedProp;
+    private static PropertyInfo? s_texAssetValueProp;
+    private static PropertyInfo? s_texAssetIsLoadedProp;
+    private static PropertyInfo? s_itemAssetValueProp;
+    private static PropertyInfo? s_itemAssetIsLoadedProp;
+    private static PropertyInfo? s_fontAssetValueProp;
+    private static PropertyInfo? s_fontAssetIsLoadedProp;
     private static MethodInfo? s_drawAnimGetFrameMethod;
+    private static FieldInfo? s_rectXField;
+    private static FieldInfo? s_rectYField;
+    private static FieldInfo? s_rectWField;
+    private static FieldInfo? s_rectHField;
+    private static PropertyInfo? s_texWProp;
+    private static PropertyInfo? s_texHProp;
 
     // Keyboard & Keys
     private static MethodInfo? s_kbIsKeyDownMethod;
-    private static object? s_keyInsert;
+    private static object? s_keyToggle;
     private static object? s_keyEscape;
     private static object? s_keyEnter;
     private static object? s_keyShiftLeft;
@@ -238,6 +261,8 @@ public static class IosDebugMenu
     private static FieldInfo? s_plImmuneField;
     private static FieldInfo? s_plImmuneTimeField;
     private static FieldInfo? s_plNoFallDmgField;
+    private static FieldInfo? s_plFallStartField;
+    private static FieldInfo? s_plFallStart2Field;
     private static FieldInfo? s_plBreathField;
     private static FieldInfo? s_plBreathMaxField;
     private static FieldInfo? s_plWingTimeField;
@@ -246,9 +271,9 @@ public static class IosDebugMenu
     private static FieldInfo? s_plRocketTimeMaxField;
     private static FieldInfo? s_plMoveSpeedField;
     private static FieldInfo? s_plMaxRunSpeedField;
+    private static FieldInfo? s_plAccRunSpeedField;
     private static FieldInfo? s_plRunAccelField;
     private static FieldInfo? s_plBuffTypeField;
-    private static FieldInfo? s_plBuffTimeField;
     private static FieldInfo? s_plCtrlUpField;
     private static FieldInfo? s_plCtrlDownField;
     private static FieldInfo? s_plCtrlLeftField;
@@ -259,6 +284,7 @@ public static class IosDebugMenu
     private static MethodInfo? s_plAddBuffMethod;
     private static MethodInfo? s_plTeleportMethod;
     private static MethodInfo? s_plGetSourceMiscMethod;
+    private static MethodInfo? s_entityNaturalSourceMethod;
 
     // Item / NPC / Proj / Lang / Loader / NetMessage
     private static FieldInfo? s_itemTypeField;
@@ -266,8 +292,9 @@ public static class IosDebugMenu
     private static FieldInfo? s_itemMaxStackField;
     private static FieldInfo? s_itemPrefixField;
     private static PropertyInfo? s_itemIsAirProp;
-    private static MethodInfo? s_itemSetDefaults1;
-    private static MethodInfo? s_itemSetDefaults2;
+    private static MethodInfo? s_itemSetDefaultsMethod;
+    private static MethodInfo? s_itemTurnToAirMethod;
+    private static FieldInfo? s_entityActiveField;
 
     private static FieldInfo? s_npcActiveField;
     private static FieldInfo? s_npcFriendlyField;
@@ -278,7 +305,6 @@ public static class IosDebugMenu
     private static MethodInfo? s_npcNewNpcMethod;
 
     private static FieldInfo? s_projActiveField;
-    private static MethodInfo? s_projKillMethod;
 
     private static MethodInfo? s_langGetItemNameMethod;
     private static MethodInfo? s_langGetNpcNameMethod;
@@ -294,8 +320,16 @@ public static class IosDebugMenu
     private static FieldInfo? s_buffCountField;
     private static MethodInfo? s_getModBuffMethod;
 
+    private static PropertyInfo? s_modPropOnItem;
+    private static PropertyInfo? s_modPropOnNpc;
+    private static PropertyInfo? s_modPropOnBuff;
+    private static PropertyInfo? s_modDispCleanProp;
+    private static PropertyInfo? s_modDispProp;
+    private static PropertyInfo? s_modNameProp;
+
     private static FieldInfo? s_samplesItemsByTypeField;
     private static FieldInfo? s_samplesNpcsByNetIdField;
+    private static FieldInfo? s_npcSetBossBestiaryField;
     private static MethodInfo? s_netSendDataMethod;
     private static MethodInfo? s_soundPlayMethod;
     private static object? s_soundGrabValue;
@@ -360,11 +394,12 @@ public static class IosDebugMenu
         {
             if (!ResolveHandles(tml, log))
             {
-                log("[DebugMenu] Warning: Required tML/FNA types not found; Insert menu disabled.");
+                log("[DebugMenu] Warning: Required tML/FNA types not found; F10 menu disabled.");
                 return;
             }
 
             Type? sysLoaderType = tml.GetType("Terraria.ModLoader.SystemLoader", throwOnError: false);
+            Type? playerLoaderType = tml.GetType("Terraria.ModLoader.PlayerLoader", throwOnError: false);
             Type? modLoaderType = tml.GetType("Terraria.ModLoader.ModLoader", throwOnError: false);
 
             // 1. ILHook on SystemLoader.PostDrawInterface(SpriteBatch) -> calls IosDebugMenu.DrawOverlay(object)
@@ -382,7 +417,7 @@ public static class IosDebugMenu
 
             if (postDrawInterface == null || drawOverlayMethod == null)
             {
-                log("[DebugMenu] Warning: SystemLoader.PostDrawInterface not found; Insert menu disabled.");
+                log("[DebugMenu] Warning: SystemLoader.PostDrawInterface not found; F10 menu disabled.");
                 return;
             }
 
@@ -397,7 +432,33 @@ public static class IosDebugMenu
                 }
             }));
 
-            // 2. Hook SystemLoader.PreUpdatePlayers() to block world clicks/scroll when menu is hovered
+            // 2. ILHook on PlayerLoader.PostUpdateRunSpeeds(Player) for Singleplayer Move Speed Boost
+            MethodInfo? postUpdateRunSpeeds = playerLoaderType?.GetMethod(
+                "PostUpdateRunSpeeds",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static
+            );
+            MethodInfo? onRunSpeedsMethod = typeof(IosDebugMenu).GetMethod(
+                nameof(OnPostUpdateRunSpeeds),
+                BindingFlags.Public | BindingFlags.Static,
+                null,
+                new[] { typeof(object) },
+                null
+            );
+            if (postUpdateRunSpeeds != null && onRunSpeedsMethod != null)
+            {
+                ilHooks.Add(new ILHook(postUpdateRunSpeeds, il =>
+                {
+                    var c = new ILCursor(il);
+                    while (c.TryGotoNext(MoveType.Before, instr => instr.OpCode == OpCodes.Ret))
+                    {
+                        c.Emit(OpCodes.Ldarg_0);
+                        c.Emit(OpCodes.Call, onRunSpeedsMethod);
+                        c.Index++;
+                    }
+                }));
+            }
+
+            // 3. Hook SystemLoader.PreUpdatePlayers() to isolate menu/teleport clicks and apply God Mode pre-hit
             MethodInfo? preUpdatePlayers = sysLoaderType?.GetMethod(
                 "PreUpdatePlayers",
                 BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
@@ -414,7 +475,7 @@ public static class IosDebugMenu
                 })));
             }
 
-            // 3. Hook SystemLoader.PostUpdateEverything() to poll Insert/Escape, enforce MP lockout, and apply SP cheats
+            // 4. Hook SystemLoader.PostUpdateEverything() to poll F10/Escape, enforce MP lockout, and apply SP cheats
             MethodInfo? postUpdateEverything = sysLoaderType?.GetMethod(
                 "PostUpdateEverything",
                 BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
@@ -435,7 +496,7 @@ public static class IosDebugMenu
                 log("[DebugMenu] Warning: SystemLoader.PostUpdateEverything not found; menu hotkeys limited.");
             }
 
-            // 4. Hook ModLoader.Unload() to invalidate cached item/NPC/buff catalogs cleanly
+            // 5. Hook ModLoader.Unload() to invalidate cached item/NPC/buff catalogs cleanly
             MethodInfo? unloadMethod = modLoaderType?.GetMethod(
                 "Unload",
                 BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
@@ -453,7 +514,7 @@ public static class IosDebugMenu
             }
 
             s_installed = true;
-            log("[DebugMenu] Installed In-Game Debug Menu (press Insert in-world; SP=Full, MP=Items Only).");
+            log("[DebugMenu] Installed In-Game Debug Menu (press F10 in-world; SP=Full, MP=Items Only).");
         }
         catch (Exception ex)
         {
@@ -464,6 +525,25 @@ public static class IosDebugMenu
     // =========================================================================
     // Reflection Setup & Fast Delegate Compilation
     // =========================================================================
+    private static MethodInfo? FindMethodByPrefix(Type? type, string name, BindingFlags flags, params Type[] prefixTypes)
+    {
+        if (type == null) return null;
+        return type.GetMethods(flags)
+            .Where(m => m.Name == name)
+            .Where(m =>
+            {
+                ParameterInfo[] ps = m.GetParameters();
+                if (ps.Length < prefixTypes.Length) return false;
+                for (int i = 0; i < prefixTypes.Length; i++)
+                {
+                    if (ps[i].ParameterType != prefixTypes[i]) return false;
+                }
+                return true;
+            })
+            .OrderBy(m => m.GetParameters().Length)
+            .FirstOrDefault();
+    }
+
     private static bool ResolveHandles(Assembly tml, Action<string> log)
     {
         s_mainType = tml.GetType("Terraria.Main", throwOnError: false);
@@ -471,6 +551,7 @@ public static class IosDebugMenu
         s_itemType = tml.GetType("Terraria.Item", throwOnError: false);
         s_npcType = tml.GetType("Terraria.NPC", throwOnError: false);
         s_projType = tml.GetType("Terraria.Projectile", throwOnError: false);
+        s_entityType = tml.GetType("Terraria.Entity", throwOnError: false);
         s_langType = tml.GetType("Terraria.Lang", throwOnError: false);
         s_netMessageType = tml.GetType("Terraria.NetMessage", throwOnError: false);
         s_playerInputType = tml.GetType("Terraria.GameInput.PlayerInput", throwOnError: false);
@@ -478,6 +559,7 @@ public static class IosDebugMenu
         s_npcLoaderType = tml.GetType("Terraria.ModLoader.NPCLoader", throwOnError: false);
         s_buffLoaderType = tml.GetType("Terraria.ModLoader.BuffLoader", throwOnError: false);
         s_contentSamplesType = tml.GetType("Terraria.ID.ContentSamples", throwOnError: false);
+        s_npcIdSetsType = tml.GetType("Terraria.ID.NPCID+Sets", throwOnError: false);
         s_sandstormType = tml.GetType("Terraria.GameContent.Events.Sandstorm", throwOnError: false);
         s_soundEngineType = tml.GetType("Terraria.Audio.SoundEngine", throwOnError: false);
         s_soundIdType = tml.GetType("Terraria.ID.SoundID", throwOnError: false);
@@ -502,6 +584,8 @@ public static class IosDebugMenu
         s_mainMyPlayerField = s_mainType.GetField("myPlayer", BF);
         s_mainLocalPlayerProp = s_mainType.GetProperty("LocalPlayer", BF);
         s_mainMouseItemField = s_mainType.GetField("mouseItem", BF);
+        s_mainMouseXField = s_mainType.GetField("mouseX", BF);
+        s_mainMouseYField = s_mainType.GetField("mouseY", BF);
         s_mainMouseLeftField = s_mainType.GetField("mouseLeft", BF);
         s_mainMouseRightField = s_mainType.GetField("mouseRight", BF);
         s_mainMouseLeftRelField = s_mainType.GetField("mouseLeftRelease", BF);
@@ -515,8 +599,6 @@ public static class IosDebugMenu
         s_mainTimeField = s_mainType.GetField("time", BF);
         s_mainDayTimeField = s_mainType.GetField("dayTime", BF);
         s_mainRainingField = s_mainType.GetField("raining", BF);
-        s_mainRainTimeField = s_mainType.GetField("rainTime", BF);
-        s_mainMaxRainingField = s_mainType.GetField("maxRaining", BF);
         s_mainNpcArrayField = s_mainType.GetField("npc", BF);
         s_mainProjArrayField = s_mainType.GetField("projectile", BF);
         s_mainItemArrayField = s_mainType.GetField("item", BF);
@@ -526,12 +608,13 @@ public static class IosDebugMenu
         s_mainMaxTilesXField = s_mainType.GetField("maxTilesX", BF);
         s_mainMaxTilesYField = s_mainType.GetField("maxTilesY", BF);
         s_mainRefreshMapField = s_mainType.GetField("refreshMap", BF);
+        s_mainUpdateMapField = s_mainType.GetField("updateMap", BF);
         s_mainSpawnTileXField = s_mainType.GetField("spawnTileX", BF);
         s_mainSpawnTileYField = s_mainType.GetField("spawnTileY", BF);
         s_mainScreenPosField = s_mainType.GetField("screenPosition", BF);
         s_mainMouseWorldProp = s_mainType.GetProperty("MouseWorld", BF);
 
-        s_mainGetInputTextMethod = s_mainType.GetMethod("GetInputText", BF, null, new[] { typeof(string), typeof(bool) }, null);
+        s_mainGetInputTextMethod = FindMethodByPrefix(s_mainType, "GetInputText", BF, typeof(string));
         s_mainHandleImeMethod = s_mainType.GetMethod("HandleIME", BFI, null, Type.EmptyTypes, null);
         s_mainLoadItemMethod = s_mainType.GetMethod("LoadItem", BFI, null, new[] { typeof(int) }, null);
         s_mainStartRainMethod = s_mainType.GetMethod("StartRain", BF, null, Type.EmptyTypes, null);
@@ -555,7 +638,7 @@ public static class IosDebugMenu
         }
 
         s_kbIsKeyDownMethod = s_mainKeyStateField.FieldType.GetMethod("IsKeyDown", BFI, null, new[] { keysType }, null);
-        s_keyInsert = Enum.Parse(keysType, "Insert");
+        s_keyToggle = Enum.Parse(keysType, "F10");
         s_keyEscape = Enum.Parse(keysType, "Escape");
         s_keyEnter = Enum.Parse(keysType, "Enter");
         s_keyShiftLeft = Enum.Parse(keysType, "LeftShift");
@@ -564,9 +647,26 @@ public static class IosDebugMenu
         s_vec2YField = vec2Type.GetField("Y", BFI);
         s_vec2Ctor = vec2Type.GetConstructor(new[] { typeof(float), typeof(float) });
 
-        // PlayerInput
+        s_rectXField = rectType.GetField("X", BFI);
+        s_rectYField = rectType.GetField("Y", BFI);
+        s_rectWField = rectType.GetField("Width", BFI);
+        s_rectHField = rectType.GetField("Height", BFI);
+        s_texWProp = tex2dType.GetProperty("Width", BFI);
+        s_texHProp = tex2dType.GetProperty("Height", BFI);
+
+        // PlayerInput & MouseState
         if (s_playerInputType != null)
         {
+            s_piMouseInfoField = s_playerInputType.GetField("MouseInfo", BF);
+            s_piMouseInfoProp = s_playerInputType.GetProperty("MouseInfo", BF);
+            Type? msType = s_piMouseInfoField?.FieldType ?? s_piMouseInfoProp?.PropertyType;
+            if (msType != null)
+            {
+                s_msXProp = msType.GetProperty("X", BFI);
+                s_msYProp = msType.GetProperty("Y", BFI);
+                s_msXField = msType.GetField("X", BFI);
+                s_msYField = msType.GetField("Y", BFI);
+            }
             s_piMouseXField = s_playerInputType.GetField("MouseX", BF);
             s_piMouseXProp = s_playerInputType.GetProperty("MouseX", BF);
             s_piMouseYField = s_playerInputType.GetField("MouseY", BF);
@@ -578,14 +678,24 @@ public static class IosDebugMenu
             s_piLockScrollMethod = s_playerInputType.GetMethod("LockVanillaMouseScroll", BF, null, new[] { typeof(string) }, null);
         }
 
-        // Assets
+        // Type-matched Assets (Asset<Texture2D> vs Asset<DynamicSpriteFont>)
         s_magicPixelField = texAssetsType.GetField("MagicPixel", BF);
         s_itemTexArrayField = texAssetsType.GetField("Item", BF);
         s_mouseTextFontField = fontAssetsType.GetField("MouseText", BF);
         if (s_magicPixelField == null || s_mouseTextFontField == null) return false;
 
-        s_assetValueProp = s_magicPixelField.FieldType.GetProperty("Value", BFI);
-        s_assetIsLoadedProp = s_magicPixelField.FieldType.GetProperty("IsLoaded", BFI);
+        s_texAssetValueProp = s_magicPixelField.FieldType.GetProperty("Value", BFI);
+        s_texAssetIsLoadedProp = s_magicPixelField.FieldType.GetProperty("IsLoaded", BFI);
+
+        Type? itemAssetElemType = s_itemTexArrayField?.FieldType.GetElementType();
+        s_itemAssetValueProp = itemAssetElemType?.GetProperty("Value", BFI) ?? s_texAssetValueProp;
+        s_itemAssetIsLoadedProp = itemAssetElemType?.GetProperty("IsLoaded", BFI) ?? s_texAssetIsLoadedProp;
+
+        s_fontAssetValueProp = s_mouseTextFontField.FieldType.GetProperty("Value", BFI);
+        s_fontAssetIsLoadedProp = s_mouseTextFontField.FieldType.GetProperty("IsLoaded", BFI);
+
+        if (s_texAssetValueProp == null || s_fontAssetValueProp == null) return false;
+
         s_drawAnimGetFrameMethod = drawAnimType?.GetMethod("GetFrame", BFI, null, new[] { tex2dType, typeof(int) }, null);
 
         Type? dynFontType = s_mouseTextFontField.FieldType.IsGenericType
@@ -606,6 +716,8 @@ public static class IosDebugMenu
         s_plImmuneField = s_playerType.GetField("immune", BFI);
         s_plImmuneTimeField = s_playerType.GetField("immuneTime", BFI);
         s_plNoFallDmgField = s_playerType.GetField("noFallDmg", BFI);
+        s_plFallStartField = s_playerType.GetField("fallStart", BFI);
+        s_plFallStart2Field = s_playerType.GetField("fallStart2", BFI);
         s_plBreathField = s_playerType.GetField("breath", BFI);
         s_plBreathMaxField = s_playerType.GetField("breathMax", BFI);
         s_plWingTimeField = s_playerType.GetField("wingTime", BFI);
@@ -614,9 +726,9 @@ public static class IosDebugMenu
         s_plRocketTimeMaxField = s_playerType.GetField("rocketTimeMax", BFI);
         s_plMoveSpeedField = s_playerType.GetField("moveSpeed", BFI);
         s_plMaxRunSpeedField = s_playerType.GetField("maxRunSpeed", BFI);
+        s_plAccRunSpeedField = s_playerType.GetField("accRunSpeed", BFI);
         s_plRunAccelField = s_playerType.GetField("runAcceleration", BFI);
         s_plBuffTypeField = s_playerType.GetField("buffType", BFI);
-        s_plBuffTimeField = s_playerType.GetField("buffTime", BFI);
         s_plCtrlUpField = s_playerType.GetField("controlUp", BFI);
         s_plCtrlDownField = s_playerType.GetField("controlDown", BFI);
         s_plCtrlLeftField = s_playerType.GetField("controlLeft", BFI);
@@ -624,39 +736,54 @@ public static class IosDebugMenu
         s_plSpawnXField = s_playerType.GetField("SpawnX", BFI);
         s_plSpawnYField = s_playerType.GetField("SpawnY", BFI);
         s_plDelBuffMethod = s_playerType.GetMethod("DelBuff", BFI, null, new[] { typeof(int) }, null);
-        s_plAddBuffMethod = s_playerType.GetMethod("AddBuff", BFI, null, new[] { typeof(int), typeof(int), typeof(bool), typeof(bool) }, null);
-        s_plTeleportMethod = s_playerType.GetMethod("Teleport", BFI, null, new[] { vec2Type, typeof(int), typeof(int) }, null);
-        s_plGetSourceMiscMethod = s_playerType.GetMethod("GetSource_Misc", BFI, null, new[] { typeof(string) }, null);
+        s_plAddBuffMethod = FindMethodByPrefix(s_playerType, "AddBuff", BFI, typeof(int), typeof(int));
+        s_plTeleportMethod = FindMethodByPrefix(s_playerType, "Teleport", BFI, vec2Type);
+        s_plGetSourceMiscMethod =
+            s_playerType.GetMethod("GetSource_Misc", BFI | BindingFlags.FlattenHierarchy, null, new[] { typeof(string) }, null)
+            ?? s_playerType.GetMethod("GetSource_FromThis", BFI | BindingFlags.FlattenHierarchy, null, new[] { typeof(string) }, null);
+        s_entityNaturalSourceMethod = s_entityType?.GetMethod("GetSource_NaturalSpawn", BF, null, Type.EmptyTypes, null);
 
-        // Item / NPC / Proj / Loaders
+        // Item / NPC / Proj / Loaders (using prefix-parameter matching so optional-parameter variants resolve cleanly)
         s_itemTypeField = s_itemType.GetField("type", BFI);
         s_itemStackField = s_itemType.GetField("stack", BFI);
         s_itemMaxStackField = s_itemType.GetField("maxStack", BFI);
         s_itemPrefixField = s_itemType.GetField("prefix", BFI);
         s_itemIsAirProp = s_itemType.GetProperty("IsAir", BFI);
-        s_itemSetDefaults1 = s_itemType.GetMethod("SetDefaults", BFI, null, new[] { typeof(int) }, null);
-        s_itemSetDefaults2 = s_itemType.GetMethod("SetDefaults", BFI, null, new[] { typeof(int), typeof(bool) }, null);
+        s_itemSetDefaultsMethod = FindMethodByPrefix(s_itemType, "SetDefaults", BFI, typeof(int));
+        s_itemTurnToAirMethod = FindMethodByPrefix(s_itemType, "TurnToAir", BFI);
+        s_entityActiveField = s_itemType.GetField("active", BFI | BindingFlags.FlattenHierarchy)
+            ?? s_entityType?.GetField("active", BFI);
 
         if (s_npcType != null)
         {
-            s_npcActiveField = s_npcType.GetField("active", BFI);
+            s_npcActiveField = s_npcType.GetField("active", BFI | BindingFlags.FlattenHierarchy);
             s_npcFriendlyField = s_npcType.GetField("friendly", BFI);
             s_npcTownField = s_npcType.GetField("townNPC", BFI);
             s_npcLifeField = s_npcType.GetField("life", BFI);
             s_npcBossField = s_npcType.GetField("boss", BFI);
             s_npcStrikeKillMethod = s_npcType.GetMethod("StrikeInstantKill", BFI, null, Type.EmptyTypes, null);
-            s_npcNewNpcMethod = s_npcType.GetMethods(BF).FirstOrDefault(m => m.Name == "NewNPC");
+            s_npcNewNpcMethod = s_npcType.GetMethods(BF)
+                .Where(m => m.Name == "NewNPC")
+                .Where(m =>
+                {
+                    ParameterInfo[] ps = m.GetParameters();
+                    return ps.Length >= 4 &&
+                           ps[1].ParameterType == typeof(int) &&
+                           ps[2].ParameterType == typeof(int) &&
+                           ps[3].ParameterType == typeof(int);
+                })
+                .OrderBy(m => m.GetParameters().Length)
+                .FirstOrDefault();
         }
 
         if (s_projType != null)
         {
-            s_projActiveField = s_projType.GetField("active", BFI);
-            s_projKillMethod = s_projType.GetMethod("Kill", BFI, null, Type.EmptyTypes, null);
+            s_projActiveField = s_projType.GetField("active", BFI | BindingFlags.FlattenHierarchy);
         }
 
-        s_langGetItemNameMethod = s_langType?.GetMethod("GetItemNameValue", BF, null, new[] { typeof(int) }, null);
-        s_langGetNpcNameMethod = s_langType?.GetMethod("GetNPCNameValue", BF, null, new[] { typeof(int) }, null);
-        s_langGetBuffNameMethod = s_langType?.GetMethod("GetBuffName", BF, null, new[] { typeof(int) }, null);
+        s_langGetItemNameMethod = FindMethodByPrefix(s_langType, "GetItemNameValue", BF, typeof(int));
+        s_langGetNpcNameMethod = FindMethodByPrefix(s_langType, "GetNPCNameValue", BF, typeof(int));
+        s_langGetBuffNameMethod = FindMethodByPrefix(s_langType, "GetBuffName", BF, typeof(int));
 
         s_itemCountProp = s_itemLoaderType?.GetProperty("ItemCount", BF);
         s_itemCountField = s_itemLoaderType?.GetField("ItemCount", BF);
@@ -670,17 +797,27 @@ public static class IosDebugMenu
 
         s_samplesItemsByTypeField = s_contentSamplesType?.GetField("ItemsByType", BF);
         s_samplesNpcsByNetIdField = s_contentSamplesType?.GetField("NpcsByNetId", BF);
-        s_netSendDataMethod = s_netMessageType?.GetMethods(BF).FirstOrDefault(m => m.Name == "SendData");
+        s_npcSetBossBestiaryField = s_npcIdSetsType?.GetField("ShouldBeCountedAsBossForBestiary", BF);
+
+        s_netSendDataMethod = s_netMessageType?.GetMethods(BF)
+            .Where(m => m.Name == "SendData")
+            .Where(m =>
+            {
+                ParameterInfo[] ps = m.GetParameters();
+                return ps.Length >= 7 && ps[0].ParameterType == typeof(int) && ps[4].ParameterType == typeof(int);
+            })
+            .OrderBy(m => m.GetParameters().Length)
+            .FirstOrDefault();
 
         if (s_soundEngineType != null && s_soundIdType != null)
         {
             s_soundGrabValue = s_soundIdType.GetField("Grab", BF)?.GetValue(null);
             if (s_soundGrabValue != null)
             {
-                s_soundPlayMethod = s_soundEngineType.GetMethods(BF).FirstOrDefault(m =>
-                    m.Name == "PlaySound" &&
-                    m.GetParameters().Length >= 1 &&
-                    m.GetParameters()[0].ParameterType.Name.Contains("SoundStyle"));
+                s_soundPlayMethod = s_soundEngineType.GetMethods(BF)
+                    .Where(m => m.Name == "PlaySound" && m.GetParameters().Length >= 1 && m.GetParameters()[0].ParameterType.Name.Contains("SoundStyle"))
+                    .OrderBy(m => m.GetParameters().Length)
+                    .FirstOrDefault();
             }
         }
 
@@ -717,9 +854,6 @@ public static class IosDebugMenu
             return;
         }
 
-        // Helper expression: Color from packed uint
-        // var col = default(Color); col.PackedValue = packed;
-        // 1. s_drawTexSrcDestFn(sbObj, texObj, dx, dy, dw, dh, sx, sy, sw, sh, packedColor)
         if (sbDrawSrcDest != null)
         {
             var sbP = Expression.Parameter(typeof(object), "sb");
@@ -762,7 +896,6 @@ public static class IosDebugMenu
             ).Compile();
         }
 
-        // 2. s_drawRectFn(sbObj, x, y, w, h, packedColor) using cached magicPixel
         {
             var sbP = Expression.Parameter(typeof(object), "sb");
             var xP = Expression.Parameter(typeof(int), "x");
@@ -789,7 +922,6 @@ public static class IosDebugMenu
             ).Compile();
         }
 
-        // 3. s_drawTextFn(sbObj, fontObj, text, x, y, packedColor, scale)
         Type? fontExtType = dynFontType.Assembly.GetType("ReLogic.Graphics.DynamicSpriteFontExtensionMethods", throwOnError: false);
         MethodInfo? drawString10 = (spriteFxType != null && fontExtType != null)
             ? fontExtType.GetMethod("DrawString", BindingFlags.Public | BindingFlags.Static, null,
@@ -860,7 +992,6 @@ public static class IosDebugMenu
             ).Compile();
         }
 
-        // 4. s_measureTextWidthFn(fontObj, text) -> float
         MethodInfo? measureStr = dynFontType.GetMethod("MeasureString", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(string) }, null);
         if (measureStr != null && s_vec2XField != null)
         {
@@ -873,11 +1004,35 @@ public static class IosDebugMenu
         }
     }
 
+    private static object? InvokeWithDefaults(MethodInfo? method, object? instance, params object?[] leadingArgs)
+    {
+        if (method == null) return null;
+        ParameterInfo[] ps = method.GetParameters();
+        object?[] args = new object?[ps.Length];
+        for (int i = 0; i < ps.Length; i++)
+        {
+            if (i < leadingArgs.Length)
+            {
+                args[i] = leadingArgs[i];
+            }
+            else
+            {
+                args[i] = ps[i].HasDefaultValue ? ps[i].DefaultValue : null;
+            }
+        }
+        return method.Invoke(instance, args);
+    }
+
     private static object GetMagicPixelObject()
     {
         if (s_cachedMagicPixelTex != null) return s_cachedMagicPixelTex;
         object? asset = s_magicPixelField?.GetValue(null);
-        s_cachedMagicPixelTex = asset != null ? s_assetValueProp?.GetValue(asset) : null;
+        if (asset == null) return null!;
+        if (s_texAssetIsLoadedProp != null && !(bool)(s_texAssetIsLoadedProp.GetValue(asset) ?? false))
+        {
+            return null!;
+        }
+        s_cachedMagicPixelTex = s_texAssetValueProp?.GetValue(asset);
         return s_cachedMagicPixelTex!;
     }
 
@@ -885,7 +1040,12 @@ public static class IosDebugMenu
     {
         if (s_cachedFont != null) return s_cachedFont;
         object? asset = s_mouseTextFontField?.GetValue(null);
-        s_cachedFont = asset != null ? s_assetValueProp?.GetValue(asset) : null;
+        if (asset == null) return null;
+        if (s_fontAssetIsLoadedProp != null && !(bool)(s_fontAssetIsLoadedProp.GetValue(asset) ?? false))
+        {
+            return null;
+        }
+        s_cachedFont = s_fontAssetValueProp?.GetValue(asset);
         return s_cachedFont;
     }
 
@@ -917,18 +1077,22 @@ public static class IosDebugMenu
             s_visible = false;
             s_searchFocused = false;
             s_dragging = false;
-            s_prevInsertDown = IsKeyDown(s_keyInsert);
+            s_pendingCursorTeleport = false;
+            s_lastDrawMx = -1;
+            s_lastDrawMy = -1;
+            s_prevToggleDown = IsKeyDown(s_keyToggle);
             s_prevEscapeDown = IsKeyDown(s_keyEscape);
             s_prevEnterDown = IsKeyDown(s_keyEnter);
             return;
         }
 
-        bool insertDown = IsKeyDown(s_keyInsert);
+        bool toggleDown = IsKeyDown(s_keyToggle);
         bool escapeDown = IsKeyDown(s_keyEscape);
 
-        // Insert toggles menu anywhere in-world (unless actively typing in vanilla chat)
-        if (insertDown && !s_prevInsertDown && !IsDrawingChat())
+        // F10 toggles menu anywhere in-world (unless actively typing in vanilla chat)
+        if (toggleDown && !s_prevToggleDown && !IsDrawingChat())
         {
+            s_pendingCursorTeleport = false;
             s_visible = !s_visible;
             if (!s_visible)
             {
@@ -941,20 +1105,28 @@ public static class IosDebugMenu
             }
         }
 
-        if (escapeDown && !s_prevEscapeDown && s_visible)
+        if (escapeDown && !s_prevEscapeDown)
         {
-            if (s_searchFocused)
+            if (s_pendingCursorTeleport)
             {
-                s_searchFocused = false;
+                s_pendingCursorTeleport = false;
+                SetToast("Click-Teleport cancelled");
             }
-            else
+            else if (s_visible)
             {
-                s_visible = false;
-                s_dragging = false;
+                if (s_searchFocused)
+                {
+                    s_searchFocused = false;
+                }
+                else
+                {
+                    s_visible = false;
+                    s_dragging = false;
+                }
             }
         }
 
-        s_prevInsertDown = insertDown;
+        s_prevToggleDown = toggleDown;
         s_prevEscapeDown = escapeDown;
     }
 
@@ -973,29 +1145,87 @@ public static class IosDebugMenu
         s_noClip = false;
         s_freezeTime = false;
         s_speedMult = 1;
+        s_pendingCursorTeleport = false;
     }
 
     private static void PreUpdateInputBlock()
     {
-        if (!s_visible || IsGameMenu()) return;
+        if (IsGameMenu()) return;
 
         try
         {
-            (int mx, int my) = GetUiMouse();
+            object? player = s_mainLocalPlayerProp?.GetValue(null);
+            if (player == null) return;
+
+            // Apply God Mode before Player.Update() checks damage collisions
+            if (!IsMultiplayer() && s_godMode)
+            {
+                s_plImmuneField?.SetValue(player, true);
+                s_plImmuneTimeField?.SetValue(player, 10);
+                s_plNoFallDmgField?.SetValue(player, true);
+            }
+
+            if (!IsMultiplayer() && s_pendingCursorTeleport)
+            {
+                s_plMouseInterfaceField?.SetValue(player, true);
+            }
+
+            if (!s_visible) return;
+
+            (int mx, int my) = GetPreUpdateUiMouse();
             bool inside = s_winX >= 0 && mx >= s_winX && mx <= s_winX + WinW && my >= s_winY && my <= s_winY + WinH;
             if (inside || s_dragging || s_searchFocused)
             {
-                object? player = s_mainLocalPlayerProp?.GetValue(null);
-                if (player != null)
-                {
-                    s_plMouseInterfaceField?.SetValue(player, true);
-                }
+                s_plMouseInterfaceField?.SetValue(player, true);
                 s_piLockScrollMethod?.Invoke(null, new object?[] { "IosDebugMenu" });
+            }
+
+            if (s_searchFocused)
+            {
+                if (s_piWritingTextProp != null) s_piWritingTextProp.SetValue(null, true);
+                else s_piWritingTextField?.SetValue(null, true);
             }
         }
         catch
         {
             // Keep pre-update fault-tolerant
+        }
+    }
+
+    public static void OnPostUpdateRunSpeeds(object? playerObj)
+    {
+        try
+        {
+            if (IsMultiplayer() || s_speedMult <= 1 || playerObj == null || IsGameMenu()) return;
+            object? localPlayer = s_mainLocalPlayerProp?.GetValue(null);
+            if (!ReferenceEquals(playerObj, localPlayer)) return;
+
+            float factor = s_speedMult == 2 ? 1.75f : 2.5f;
+
+            if (s_plMaxRunSpeedField != null)
+            {
+                float v = Convert.ToSingle(s_plMaxRunSpeedField.GetValue(playerObj) ?? 3f);
+                s_plMaxRunSpeedField.SetValue(playerObj, Math.Max(3f, v) * factor);
+            }
+            if (s_plAccRunSpeedField != null)
+            {
+                float v = Convert.ToSingle(s_plAccRunSpeedField.GetValue(playerObj) ?? 3f);
+                s_plAccRunSpeedField.SetValue(playerObj, Math.Max(3f, v) * factor);
+            }
+            if (s_plRunAccelField != null)
+            {
+                float v = Convert.ToSingle(s_plRunAccelField.GetValue(playerObj) ?? 0.08f);
+                s_plRunAccelField.SetValue(playerObj, Math.Max(0.12f, v) * factor);
+            }
+            if (s_plMoveSpeedField != null)
+            {
+                float v = Convert.ToSingle(s_plMoveSpeedField.GetValue(playerObj) ?? 1f);
+                s_plMoveSpeedField.SetValue(playerObj, v * factor);
+            }
+        }
+        catch
+        {
+            // Keep player run speed hook fault-tolerant
         }
     }
 
@@ -1056,17 +1286,6 @@ public static class IosDebugMenu
             s_plStatManaField.SetValue(player, s_plStatManaMax2Field.GetValue(player));
         }
 
-        if (s_speedMult > 1)
-        {
-            float factor = s_speedMult == 2 ? 1.85f : 2.75f;
-            float baseMove = Convert.ToSingle(s_plMoveSpeedField?.GetValue(player) ?? 1f);
-            float baseMaxRun = Convert.ToSingle(s_plMaxRunSpeedField?.GetValue(player) ?? 3f);
-            float baseAccel = Convert.ToSingle(s_plRunAccelField?.GetValue(player) ?? 0.08f);
-            s_plMoveSpeedField?.SetValue(player, Math.Max(baseMove, factor));
-            s_plMaxRunSpeedField?.SetValue(player, Math.Max(baseMaxRun, 3f * factor));
-            s_plRunAccelField?.SetValue(player, Math.Max(baseAccel, 0.20f * factor));
-        }
-
         if (s_noClip && s_plPositionField != null && s_plVelocityField != null && s_vec2XField != null && s_vec2YField != null)
         {
             object? pos = s_plPositionField.GetValue(player);
@@ -1088,6 +1307,10 @@ public static class IosDebugMenu
                 object zeroVel = s_vec2Ctor != null ? s_vec2Ctor.Invoke(new object[] { 0f, 0f }) : pos;
                 s_plVelocityField.SetValue(player, zeroVel);
                 s_plNoFallDmgField?.SetValue(player, true);
+
+                int tileY = (int)(py / 16f);
+                s_plFallStartField?.SetValue(player, tileY);
+                s_plFallStart2Field?.SetValue(player, tileY);
             }
         }
 
@@ -1107,15 +1330,42 @@ public static class IosDebugMenu
 
         try
         {
-            // When Singleplayer Autopause freezes DoUpdateInWorld, poll hotkeys here so Insert always responds.
+            // When Singleplayer Autopause freezes DoUpdateInWorld, poll hotkeys here so F10/Esc always respond.
             if (IsGamePaused())
             {
                 PollHotkeys();
             }
 
-            if (!s_visible) return;
-
             EnforceMultiplayerLockout();
+            bool mp = IsMultiplayer();
+
+            bool leftDown = (bool)(s_mainMouseLeftField?.GetValue(null) ?? false);
+            bool rightDown = (bool)(s_mainMouseRightField?.GetValue(null) ?? false);
+            bool justLeft = leftDown && !s_prevMouseLeft;
+            bool justRight = rightDown && !s_prevMouseRight;
+            s_prevMouseLeft = leftDown;
+            s_prevMouseRight = rightDown;
+
+            if (!mp && s_pendingCursorTeleport)
+            {
+                int sw = (int)(s_mainScreenWField?.GetValue(null) ?? 1280);
+                int bannerW = 460;
+                int bx = Math.Max(8, (sw - bannerW) / 2);
+                int by = 18;
+                DrawFilledRect(spriteBatch, bx, by, bannerW, 28, ColTitleBg);
+                DrawBorder(spriteBatch, bx, by, bannerW, 28, ColAccent);
+                DrawTextCentered(spriteBatch, "Click-Teleport Armed - Click anywhere to teleport (Esc to cancel)", bx, by, bannerW, 28, ColText, 0.76f);
+
+                if (justLeft)
+                {
+                    s_mainMouseLeftRelField?.SetValue(null, false);
+                    ExecuteTeleportToCursor();
+                    s_pendingCursorTeleport = false;
+                }
+                return;
+            }
+
+            if (!s_visible) return;
 
             int screenW = (int)(s_mainScreenWField?.GetValue(null) ?? 1280);
             int screenH = (int)(s_mainScreenHField?.GetValue(null) ?? 800);
@@ -1125,13 +1375,7 @@ public static class IosDebugMenu
                 s_winY = Math.Max(16, (screenH - WinH) / 2);
             }
 
-            (int mx, int my) = GetUiMouse();
-            bool leftDown = (bool)(s_mainMouseLeftField?.GetValue(null) ?? false);
-            bool rightDown = (bool)(s_mainMouseRightField?.GetValue(null) ?? false);
-            bool justLeft = leftDown && !s_prevMouseLeft;
-            bool justRight = rightDown && !s_prevMouseRight;
-            s_prevMouseLeft = leftDown;
-            s_prevMouseRight = rightDown;
+            (int mx, int my) = GetUiMouseInDraw();
 
             // Title-bar dragging
             bool inTitle = mx >= s_winX && mx <= s_winX + WinW - 34 && my >= s_winY && my <= s_winY + TitleH;
@@ -1180,9 +1424,8 @@ public static class IosDebugMenu
             // Title bar
             DrawFilledRect(spriteBatch, s_winX, s_winY, WinW, TitleH, ColTitleBg);
             DrawFilledRect(spriteBatch, s_winX, s_winY + TitleH - 1, WinW, 1, ColBorder);
-            DrawText(spriteBatch, "tML iOS Debug Menu [Insert]", s_winX + 10, s_winY + 6, ColText, 0.85f);
+            DrawText(spriteBatch, "tML iOS Debug Menu [F10]", s_winX + 10, s_winY + 6, ColText, 0.85f);
 
-            bool mp = IsMultiplayer();
             string modeLabel = mp ? "MP: Items Only" : "SP: Full Access";
             uint modeCol = mp ? ColMpBadge : ColSpBadge;
             int badgeW = mp ? 124 : 132;
@@ -1256,7 +1499,7 @@ public static class IosDebugMenu
                 ? s_statusText
                 : (s_tab == DebugTab.Items
                     ? "L-Click: Spawn Stack | R-Click: Spawn x1 | Wheel: Scroll"
-                    : "Esc: Close | Drag title bar to move");
+                    : "F10 / Esc: Close | Drag title bar to move");
             uint footCol = hasToast ? ColSpBadge : ColMuted;
             DrawText(spriteBatch, footMsg, s_winX + 10, footY + 5, footCol, 0.72f);
         }
@@ -1283,14 +1526,13 @@ public static class IosDebugMenu
     {
         EnsureItemCatalog();
 
-        // Top controls row: [Search box] [x] [Src: All/Mod/Van] [Qty: x1/x10/Max]
         int barH = 26;
         int qtyBtnW = 74;
         int srcBtnW = 84;
         int clearW = 24;
         int searchW = w - qtyBtnW - srcBtnW - clearW - 18;
 
-        DrawSearchBox(sb, x, y, searchW, barH, ref s_itemSearch, "Search items by name, mod, or #id...", mx, my, justLeft);
+        DrawSearchBox(sb, x, y, searchW, barH, s_itemSearch, "Search items by name, mod, or #id...", mx, my, justLeft);
 
         if (DrawButton(sb, "C", x + searchW + 4, y, clearW, barH, mx, my, justLeft, ColBtn, ColBtnHover, 0.74f))
         {
@@ -1321,7 +1563,6 @@ public static class IosDebugMenu
             s_stackPreset = (StackPreset)(((int)s_stackPreset + 1) % 3);
         }
 
-        // Filtered list
         List<ItemEntry> filtered = GetFilteredItems();
         int listY = y + barH + 8;
         int listH = h - barH - 8;
@@ -1331,8 +1572,7 @@ public static class IosDebugMenu
 
         if (scrollDelta != 0 && mx >= x && mx <= x + w && my >= listY && my <= listY + listH)
         {
-            int step = scrollDelta > 0 ? -3 : 3;
-            s_itemScroll += step;
+            s_itemScroll += scrollDelta > 0 ? -3 : 3;
         }
         s_itemScroll = Math.Clamp(s_itemScroll, 0, maxScroll);
 
@@ -1446,9 +1686,9 @@ public static class IosDebugMenu
         {
             TeleportToSpawn();
         }
-        if (DrawButton(sb, "Teleport to Cursor", x + colW + 10, cy, colW, btnH, mx, my, justLeft, ColBtn, ColBtnHover, 0.80f))
+        if (DrawButton(sb, "Click-Teleport (Next Click)", x + colW + 10, cy, colW, btnH, mx, my, justLeft, ColBtn, ColBtnHover, 0.80f))
         {
-            TeleportToCursor();
+            ArmClickTeleport();
         }
 
         cy += btnH + 8;
@@ -1530,7 +1770,7 @@ public static class IosDebugMenu
         int clearW = 24;
         int searchW = w - bossBtnW - clearW - 12;
 
-        DrawSearchBox(sb, x, y, searchW, barH, ref s_npcSearch, "Search NPCs / Bosses by name, mod, or #id...", mx, my, justLeft);
+        DrawSearchBox(sb, x, y, searchW, barH, s_npcSearch, "Search NPCs / Bosses by name, mod, or #id...", mx, my, justLeft);
 
         if (DrawButton(sb, "C", x + searchW + 4, y, clearW, barH, mx, my, justLeft, ColBtn, ColBtnHover, 0.74f))
         {
@@ -1608,7 +1848,7 @@ public static class IosDebugMenu
         int clearW = 24;
         int searchW = w - clearBuffsW - clearW - 12;
 
-        DrawSearchBox(sb, x, y, searchW, barH, ref s_buffSearch, "Search buffs by name, mod, or #id...", mx, my, justLeft);
+        DrawSearchBox(sb, x, y, searchW, barH, s_buffSearch, "Search buffs by name, mod, or #id...", mx, my, justLeft);
 
         if (DrawButton(sb, "C", x + searchW + 4, y, clearW, barH, mx, my, justLeft, ColBtn, ColBtnHover, 0.74f))
         {
@@ -1680,6 +1920,10 @@ public static class IosDebugMenu
         s_visible = false;
         s_searchFocused = false;
         s_dragging = false;
+        s_pendingCursorTeleport = false;
+        s_lastDrawMx = -1;
+        s_lastDrawMy = -1;
+        s_modNameCache.Clear();
         s_allItems = null;
         s_filteredItems = null;
         s_lastItemQueryKey = string.Empty;
@@ -1694,19 +1938,34 @@ public static class IosDebugMenu
         s_mapUpdateFn = null;
     }
 
-    private static string GetModDisplayName(object? modObj, MethodInfo? getModEntityMethod, int id)
+    private static string GetModDisplayName(MethodInfo? getModEntityMethod, ref PropertyInfo? modPropCache, int id)
     {
         if (getModEntityMethod == null) return "Vanilla";
         try
         {
             object? modEntity = getModEntityMethod.Invoke(null, new object[] { id });
             if (modEntity == null) return "Vanilla";
-            object? mod = modEntity.GetType().GetProperty("Mod")?.GetValue(modEntity);
+
+            modPropCache ??= modEntity.GetType().GetProperty("Mod");
+            object? mod = modPropCache?.GetValue(modEntity);
             if (mod == null) return "Mod";
-            string? disp = mod.GetType().GetProperty("DisplayNameClean")?.GetValue(mod) as string
-                ?? mod.GetType().GetProperty("DisplayName")?.GetValue(mod) as string
-                ?? mod.GetType().GetProperty("Name")?.GetValue(mod) as string;
-            return string.IsNullOrWhiteSpace(disp) ? "Mod" : disp;
+
+            if (s_modNameCache.TryGetValue(mod, out string? cached))
+            {
+                return cached;
+            }
+
+            Type modType = mod.GetType();
+            s_modDispCleanProp ??= modType.GetProperty("DisplayNameClean");
+            s_modDispProp ??= modType.GetProperty("DisplayName");
+            s_modNameProp ??= modType.GetProperty("Name");
+
+            string? disp = s_modDispCleanProp?.GetValue(mod) as string
+                ?? s_modDispProp?.GetValue(mod) as string
+                ?? s_modNameProp?.GetValue(mod) as string;
+            string result = string.IsNullOrWhiteSpace(disp) ? "Mod" : disp;
+            s_modNameCache[mod] = result;
+            return result;
         }
         catch
         {
@@ -1729,7 +1988,7 @@ public static class IosDebugMenu
             string name = (s_langGetItemNameMethod?.Invoke(null, new object[] { id }) as string) ?? string.Empty;
             if (string.IsNullOrWhiteSpace(name)) continue;
 
-            string modName = GetModDisplayName(null, s_getModItemMethod, id);
+            string modName = GetModDisplayName(s_getModItemMethod, ref s_modPropOnItem, id);
             bool isModded = modName != "Vanilla";
             int maxStack = 9999;
 
@@ -1787,15 +2046,16 @@ public static class IosDebugMenu
 
         var list = new List<NpcEntry>(count);
         IDictionary? samples = s_samplesNpcsByNetIdField?.GetValue(null) as IDictionary;
+        bool[]? bestiaryBoss = s_npcSetBossBestiaryField?.GetValue(null) as bool[];
 
         for (int id = 1; id < count; id++)
         {
             string name = (s_langGetNpcNameMethod?.Invoke(null, new object[] { id }) as string) ?? string.Empty;
             if (string.IsNullOrWhiteSpace(name)) continue;
 
-            string modName = GetModDisplayName(null, s_getModNpcMethod, id);
-            bool isBoss = false;
-            if (samples != null && samples.Contains(id))
+            string modName = GetModDisplayName(s_getModNpcMethod, ref s_modPropOnNpc, id);
+            bool isBoss = bestiaryBoss != null && id < bestiaryBoss.Length && bestiaryBoss[id];
+            if (!isBoss && samples != null && samples.Contains(id))
             {
                 object? sampleNpc = samples[id];
                 if (sampleNpc != null && s_npcBossField != null)
@@ -1854,7 +2114,7 @@ public static class IosDebugMenu
             string name = (s_langGetBuffNameMethod?.Invoke(null, new object[] { id }) as string) ?? string.Empty;
             if (string.IsNullOrWhiteSpace(name)) continue;
 
-            string modName = GetModDisplayName(null, s_getModBuffMethod, id);
+            string modName = GetModDisplayName(s_getModBuffMethod, ref s_modPropOnBuff, id);
             bool isDebuff = debuffs != null && id < debuffs.Length && debuffs[id];
 
             list.Add(new BuffEntry
@@ -1900,7 +2160,7 @@ public static class IosDebugMenu
         {
             object? player = s_mainLocalPlayerProp?.GetValue(null);
             Array? inv = s_plInventoryField?.GetValue(player) as Array;
-            if (player == null || inv == null) return;
+            if (player == null || inv == null || s_itemType == null) return;
 
             int targetSlot = -1;
             object? targetItem = null;
@@ -1910,7 +2170,12 @@ public static class IosDebugMenu
             for (int i = 0; i < limit; i++)
             {
                 object? slotObj = inv.GetValue(i);
-                if (slotObj == null) continue;
+                if (slotObj == null)
+                {
+                    slotObj = Activator.CreateInstance(s_itemType);
+                    if (slotObj == null) continue;
+                    inv.SetValue(slotObj, i);
+                }
                 bool isAir = s_itemIsAirProp != null
                     ? (bool)(s_itemIsAirProp.GetValue(slotObj) ?? false)
                     : ((int)(s_itemTypeField?.GetValue(slotObj) ?? 0) <= 0);
@@ -1945,25 +2210,23 @@ public static class IosDebugMenu
                 return;
             }
 
-            if (s_itemSetDefaults1 != null)
-            {
-                s_itemSetDefaults1.Invoke(targetItem, new object[] { itemId });
-            }
-            else if (s_itemSetDefaults2 != null)
-            {
-                s_itemSetDefaults2.Invoke(targetItem, new object[] { itemId, false });
-            }
+            InvokeWithDefaults(s_itemSetDefaultsMethod, targetItem, itemId);
 
             int maxStack = Math.Max(1, (int)(s_itemMaxStackField?.GetValue(targetItem) ?? 1));
             int finalStack = Math.Clamp(desiredStack, 1, maxStack);
             s_itemStackField?.SetValue(targetItem, finalStack);
+
+            if (targetSlot == 58 && inv.Length > 58)
+            {
+                inv.SetValue(targetItem, 58);
+            }
 
             // Sync slot to server when in Multiplayer
             if (IsMultiplayer() && s_netSendDataMethod != null)
             {
                 int myPlayer = (int)(s_mainMyPlayerField?.GetValue(null) ?? 0);
                 int prefix = Convert.ToInt32(s_itemPrefixField?.GetValue(targetItem) ?? 0);
-                InvokeNetSendData(5, -1, -1, myPlayer, (float)targetSlot, (float)prefix);
+                InvokeWithDefaults(s_netSendDataMethod, null, 5, -1, -1, null, myPlayer, (float)targetSlot, (float)prefix);
             }
 
             PlayGrabSound();
@@ -1974,25 +2237,6 @@ public static class IosDebugMenu
         {
             SetToast($"Spawn failed: {ex.Message}");
         }
-    }
-
-    private static void InvokeNetSendData(int msgType, int remoteClient, int ignoreClient, int number, float number2, float number3)
-    {
-        if (s_netSendDataMethod == null) return;
-        ParameterInfo[] ps = s_netSendDataMethod.GetParameters();
-        object?[] args = new object?[ps.Length];
-        for (int i = 0; i < ps.Length; i++)
-        {
-            args[i] = ps[i].HasDefaultValue ? ps[i].DefaultValue : null;
-        }
-        if (ps.Length > 0) args[0] = msgType;
-        if (ps.Length > 1) args[1] = remoteClient;
-        if (ps.Length > 2) args[2] = ignoreClient;
-        if (ps.Length > 3) args[3] = null; // NetworkText
-        if (ps.Length > 4) args[4] = number;
-        if (ps.Length > 5) args[5] = number2;
-        if (ps.Length > 6) args[6] = number3;
-        s_netSendDataMethod.Invoke(null, args);
     }
 
     private static void HealPlayer()
@@ -2054,7 +2298,7 @@ public static class IosDebugMenu
         if (IsMultiplayer()) return;
         object? player = s_mainLocalPlayerProp?.GetValue(null);
         if (player == null || s_plAddBuffMethod == null) return;
-        s_plAddBuffMethod.Invoke(player, new object[] { entry.Id, 30 * 60 * 60, true, false });
+        InvokeWithDefaults(s_plAddBuffMethod, player, entry.Id, 30 * 60 * 60);
         SetToast($"Applied {entry.Name} (30m)");
     }
 
@@ -2072,11 +2316,21 @@ public static class IosDebugMenu
             sy = (int)(s_mainSpawnTileYField?.GetValue(null) ?? 0);
         }
         object pos = s_vec2Ctor.Invoke(new object[] { sx * 16f, (sy - 3) * 16f });
-        s_plTeleportMethod.Invoke(player, new object[] { pos, 1, 0 });
+        InvokeWithDefaults(s_plTeleportMethod, player, pos, 1, 0);
         SetToast($"Teleported to Spawn ({sx}, {sy})");
     }
 
-    private static void TeleportToCursor()
+    private static void ArmClickTeleport()
+    {
+        if (IsMultiplayer()) return;
+        s_pendingCursorTeleport = true;
+        s_visible = false;
+        s_searchFocused = false;
+        s_dragging = false;
+        SetToast("Click-Teleport armed");
+    }
+
+    private static void ExecuteTeleportToCursor()
     {
         if (IsMultiplayer()) return;
         object? player = s_mainLocalPlayerProp?.GetValue(null);
@@ -2099,42 +2353,50 @@ public static class IosDebugMenu
             float spY = Convert.ToSingle(s_vec2YField.GetValue(screenPos));
             dest = s_vec2Ctor.Invoke(new object[] { spX + GetRawMouseX() - 10f, spY + GetRawMouseY() - 21f });
         }
-        s_plTeleportMethod.Invoke(player, new object[] { dest, 1, 0 });
+        InvokeWithDefaults(s_plTeleportMethod, player, dest, 1, 0);
         SetToast("Teleported to Cursor");
     }
 
     private static void RevealFullMap()
     {
         if (IsMultiplayer()) return;
-        object? map = s_mainMapField?.GetValue(null);
-        if (map == null) return;
-
-        if (s_mapUpdateFn == null)
+        try
         {
-            MethodInfo? updateMethod = map.GetType().GetMethod("Update", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, new[] { typeof(int), typeof(int), typeof(byte) }, null);
-            if (updateMethod == null) return;
+            object? map = s_mainMapField?.GetValue(null);
+            if (map == null) return;
 
-            var mP = Expression.Parameter(typeof(object), "map");
-            var xP = Expression.Parameter(typeof(int), "x");
-            var yP = Expression.Parameter(typeof(int), "y");
-            var lP = Expression.Parameter(typeof(byte), "light");
-            s_mapUpdateFn = Expression.Lambda<Action<object, int, int, byte>>(
-                Expression.Call(Expression.Convert(mP, map.GetType()), updateMethod, xP, yP, lP),
-                mP, xP, yP, lP
-            ).Compile();
-        }
-
-        int maxX = (int)(s_mainMaxTilesXField?.GetValue(null) ?? 0);
-        int maxY = (int)(s_mainMaxTilesYField?.GetValue(null) ?? 0);
-        for (int x = 0; x < maxX; x++)
-        {
-            for (int y = 0; y < maxY; y++)
+            if (s_mapUpdateFn == null)
             {
-                s_mapUpdateFn(map, x, y, 255);
+                MethodInfo? updateMethod = map.GetType().GetMethod("Update", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, new[] { typeof(int), typeof(int), typeof(byte) }, null);
+                if (updateMethod == null) return;
+
+                var mP = Expression.Parameter(typeof(object), "map");
+                var xP = Expression.Parameter(typeof(int), "x");
+                var yP = Expression.Parameter(typeof(int), "y");
+                var lP = Expression.Parameter(typeof(byte), "light");
+                s_mapUpdateFn = Expression.Lambda<Action<object, int, int, byte>>(
+                    Expression.Call(Expression.Convert(mP, map.GetType()), updateMethod, xP, yP, lP),
+                    mP, xP, yP, lP
+                ).Compile();
             }
+
+            int maxX = (int)(s_mainMaxTilesXField?.GetValue(null) ?? 0);
+            int maxY = (int)(s_mainMaxTilesYField?.GetValue(null) ?? 0);
+            for (int x = 0; x < maxX; x++)
+            {
+                for (int y = 0; y < maxY; y++)
+                {
+                    s_mapUpdateFn(map, x, y, 255);
+                }
+            }
+            s_mainUpdateMapField?.SetValue(null, true);
+            s_mainRefreshMapField?.SetValue(null, true);
+            SetToast($"Revealed full map ({maxX}x{maxY})");
         }
-        s_mainRefreshMapField?.SetValue(null, true);
-        SetToast($"Revealed full map ({maxX}x{maxY})");
+        catch (Exception ex)
+        {
+            SetToast($"Reveal map failed: {ex.Message}");
+        }
     }
 
     private static void SetWorldTime(bool dayTime, double time, string label)
@@ -2259,8 +2521,17 @@ public static class IosDebugMenu
             if (item == null) continue;
             int type = (int)(s_itemTypeField?.GetValue(item) ?? 0);
             if (type <= 0) continue;
-            s_itemTypeField?.SetValue(item, 0);
-            s_itemStackField?.SetValue(item, 0);
+
+            if (s_itemTurnToAirMethod != null)
+            {
+                InvokeWithDefaults(s_itemTurnToAirMethod, item);
+            }
+            else
+            {
+                s_itemTypeField?.SetValue(item, 0);
+                s_itemStackField?.SetValue(item, 0);
+            }
+            s_entityActiveField?.SetValue(item, false);
             cleared++;
         }
         SetToast($"Cleared {cleared} dropped item(s)");
@@ -2278,20 +2549,10 @@ public static class IosDebugMenu
 
         int sx = (int)Convert.ToSingle(s_vec2XField.GetValue(center)) + 160;
         int sy = (int)Convert.ToSingle(s_vec2YField.GetValue(center)) - 40;
-        object? source = s_plGetSourceMiscMethod?.Invoke(player, new object[] { "IosDebugMenu" });
+        object? source = s_plGetSourceMiscMethod?.Invoke(player, new object[] { "IosDebugMenu" })
+            ?? s_entityNaturalSourceMethod?.Invoke(null, null);
 
-        ParameterInfo[] ps = s_npcNewNpcMethod.GetParameters();
-        object?[] args = new object?[ps.Length];
-        for (int i = 0; i < ps.Length; i++)
-        {
-            args[i] = ps[i].HasDefaultValue ? ps[i].DefaultValue : null;
-        }
-        if (ps.Length > 0) args[0] = source;
-        if (ps.Length > 1) args[1] = sx;
-        if (ps.Length > 2) args[2] = sy;
-        if (ps.Length > 3) args[3] = entry.Id;
-
-        s_npcNewNpcMethod.Invoke(null, args);
+        InvokeWithDefaults(s_npcNewNpcMethod, null, source, sx, sy, entry.Id);
         SetToast($"Spawned NPC: {entry.Name}");
     }
 
@@ -2300,14 +2561,7 @@ public static class IosDebugMenu
         try
         {
             if (s_soundPlayMethod == null || s_soundGrabValue == null) return;
-            ParameterInfo[] ps = s_soundPlayMethod.GetParameters();
-            object?[] args = new object?[ps.Length];
-            for (int i = 0; i < ps.Length; i++)
-            {
-                args[i] = ps[i].HasDefaultValue ? ps[i].DefaultValue : null;
-            }
-            args[0] = s_soundGrabValue;
-            s_soundPlayMethod.Invoke(null, args);
+            InvokeWithDefaults(s_soundPlayMethod, null, s_soundGrabValue);
         }
         catch
         {
@@ -2332,14 +2586,48 @@ public static class IosDebugMenu
         return 0;
     }
 
-    private static (int x, int y) GetUiMouse()
+    private static float GetUiScale()
     {
         float scale = 1f;
         if (s_mainUiScaleProp != null) scale = Convert.ToSingle(s_mainUiScaleProp.GetValue(null) ?? 1f);
         else if (s_mainUiScaleField != null) scale = Convert.ToSingle(s_mainUiScaleField.GetValue(null) ?? 1f);
-        if (scale <= 0.01f) scale = 1f;
+        return scale > 0.01f ? scale : 1f;
+    }
 
-        return ((int)(GetRawMouseX() / scale), (int)(GetRawMouseY() / scale));
+    private static (int x, int y) GetUiMouseInDraw()
+    {
+        // Inside PostDrawInterface, PlayerInput.SetZoom_UI() has already divided Main.mouseX/Y by UIScale.
+        if (s_mainMouseXField != null && s_mainMouseYField != null)
+        {
+            s_lastDrawMx = (int)(s_mainMouseXField.GetValue(null) ?? 0);
+            s_lastDrawMy = (int)(s_mainMouseYField.GetValue(null) ?? 0);
+            return (s_lastDrawMx, s_lastDrawMy);
+        }
+
+        float scale = GetUiScale();
+        s_lastDrawMx = (int)(GetRawMouseX() / scale);
+        s_lastDrawMy = (int)(GetRawMouseY() / scale);
+        return (s_lastDrawMx, s_lastDrawMy);
+    }
+
+    private static (int x, int y) GetPreUpdateUiMouse()
+    {
+        object? ms = s_piMouseInfoProp?.GetValue(null) ?? s_piMouseInfoField?.GetValue(null);
+        if (ms != null)
+        {
+            float scale = GetUiScale();
+            int rawX = s_msXProp != null ? (int)(s_msXProp.GetValue(ms) ?? 0) : (int)(s_msXField?.GetValue(ms) ?? 0);
+            int rawY = s_msYProp != null ? (int)(s_msYProp.GetValue(ms) ?? 0) : (int)(s_msYField?.GetValue(ms) ?? 0);
+            return ((int)(rawX / scale), (int)(rawY / scale));
+        }
+
+        if (s_lastDrawMx >= 0 && s_lastDrawMy >= 0)
+        {
+            return (s_lastDrawMx, s_lastDrawMy);
+        }
+
+        float s = GetUiScale();
+        return ((int)(GetRawMouseX() / s), (int)(GetRawMouseY() / s));
     }
 
     private static int ReadAndConsumeScrollDelta()
@@ -2385,7 +2673,7 @@ public static class IosDebugMenu
 
         if (s_tab == DebugTab.Items)
         {
-            string updated = (s_mainGetInputTextMethod.Invoke(null, new object[] { s_itemSearch, false }) as string) ?? s_itemSearch;
+            string updated = (InvokeWithDefaults(s_mainGetInputTextMethod, null, s_itemSearch) as string) ?? s_itemSearch;
             if (updated != s_itemSearch)
             {
                 s_itemSearch = updated;
@@ -2394,7 +2682,7 @@ public static class IosDebugMenu
         }
         else if (s_tab == DebugTab.Npcs)
         {
-            string updated = (s_mainGetInputTextMethod.Invoke(null, new object[] { s_npcSearch, false }) as string) ?? s_npcSearch;
+            string updated = (InvokeWithDefaults(s_mainGetInputTextMethod, null, s_npcSearch) as string) ?? s_npcSearch;
             if (updated != s_npcSearch)
             {
                 s_npcSearch = updated;
@@ -2403,7 +2691,7 @@ public static class IosDebugMenu
         }
         else if (s_tab == DebugTab.Buffs)
         {
-            string updated = (s_mainGetInputTextMethod.Invoke(null, new object[] { s_buffSearch, false }) as string) ?? s_buffSearch;
+            string updated = (InvokeWithDefaults(s_mainGetInputTextMethod, null, s_buffSearch) as string) ?? s_buffSearch;
             if (updated != s_buffSearch)
             {
                 s_buffSearch = updated;
@@ -2418,7 +2706,7 @@ public static class IosDebugMenu
         int y,
         int w,
         int h,
-        ref string text,
+        string text,
         string placeholder,
         int mx,
         int my,
@@ -2532,37 +2820,46 @@ public static class IosDebugMenu
         object? asset = itemAssets.GetValue(itemId);
         if (asset == null) return;
 
-        bool loaded = (bool)(s_assetIsLoadedProp?.GetValue(asset) ?? false);
+        bool loaded = (bool)(s_itemAssetIsLoadedProp?.GetValue(asset) ?? false);
         if (!loaded)
         {
             object? mainInst = s_mainInstanceField?.GetValue(null);
             if (mainInst != null) s_mainLoadItemMethod?.Invoke(mainInst, new object[] { itemId });
+            loaded = (bool)(s_itemAssetIsLoadedProp?.GetValue(asset) ?? false);
+            if (!loaded) return;
         }
 
-        object? tex = s_assetValueProp?.GetValue(asset);
+        object? tex = s_itemAssetValueProp?.GetValue(asset);
         if (tex == null) return;
 
-        // Resolve source frame rectangle (handles animated spritesheets like Soul of Eternity / Boss Bags)
         int srcX = 0, srcY = 0, srcW = 0, srcH = 0;
         Array? anims = s_mainItemAnimationsField?.GetValue(null) as Array;
         object? anim = (anims != null && itemId < anims.Length) ? anims.GetValue(itemId) : null;
         if (anim != null && s_drawAnimGetFrameMethod != null)
         {
-            object? rect = s_drawAnimGetFrameMethod.Invoke(anim, new object[] { tex, -1 });
-            if (rect != null)
+            try
             {
-                Type rt = rect.GetType();
-                srcX = (int)(rt.GetField("X")?.GetValue(rect) ?? 0);
-                srcY = (int)(rt.GetField("Y")?.GetValue(rect) ?? 0);
-                srcW = (int)(rt.GetField("Width")?.GetValue(rect) ?? 0);
-                srcH = (int)(rt.GetField("Height")?.GetValue(rect) ?? 0);
+                object? rect = s_drawAnimGetFrameMethod.Invoke(anim, new object[] { tex, -1 });
+                if (rect != null)
+                {
+                    srcX = (int)(s_rectXField?.GetValue(rect) ?? 0);
+                    srcY = (int)(s_rectYField?.GetValue(rect) ?? 0);
+                    srcW = (int)(s_rectWField?.GetValue(rect) ?? 0);
+                    srcH = (int)(s_rectHField?.GetValue(rect) ?? 0);
+                }
+            }
+            catch
+            {
+                srcW = 0;
             }
         }
-        else
+
+        if (srcW <= 0 || srcH <= 0)
         {
-            Type tt = tex.GetType();
-            srcW = (int)(tt.GetProperty("Width")?.GetValue(tex) ?? 0);
-            srcH = (int)(tt.GetProperty("Height")?.GetValue(tex) ?? 0);
+            srcX = 0;
+            srcY = 0;
+            srcW = (int)(s_texWProp?.GetValue(tex) ?? 0);
+            srcH = (int)(s_texHProp?.GetValue(tex) ?? 0);
         }
 
         if (srcW <= 0 || srcH <= 0) return;
@@ -2578,13 +2875,13 @@ public static class IosDebugMenu
 
     private static void DrawFilledRect(object sb, int x, int y, int w, int h, uint packedColor)
     {
-        if (w <= 0 || h <= 0) return;
-        s_drawRectFn?.Invoke(sb, x, y, w, h, packedColor);
+        if (w <= 0 || h <= 0 || s_drawRectFn == null || GetMagicPixelObject() == null) return;
+        s_drawRectFn(sb, x, y, w, h, packedColor);
     }
 
     private static void DrawBorder(object sb, int x, int y, int w, int h, uint packedColor)
     {
-        if (w <= 1 || h <= 1 || s_drawRectFn == null) return;
+        if (w <= 1 || h <= 1 || s_drawRectFn == null || GetMagicPixelObject() == null) return;
         s_drawRectFn(sb, x, y, w, 1, packedColor);
         s_drawRectFn(sb, x, y + h - 1, w, 1, packedColor);
         s_drawRectFn(sb, x, y, 1, h, packedColor);
