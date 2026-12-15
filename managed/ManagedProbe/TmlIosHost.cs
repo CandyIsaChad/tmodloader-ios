@@ -724,7 +724,11 @@ public static class TmlIosHost
             );
             AddHook(mmModify, new Action<Action<MethodBase, ILContext.Manipulator>, MethodBase, ILContext.Manipulator>((orig, method, callback) =>
             {
-                if (method != null && callback != null && !s_seenIlHooks.TryAdd((method, callback.Method), 0))
+                if (method == null || callback == null)
+                {
+                    return;
+                }
+                if (!s_seenIlHooks.TryAdd((method, callback.Method), 0))
                 {
                     return;
                 }
@@ -789,6 +793,9 @@ public static class TmlIosHost
 
         // 11. Wire in-game "Download Mods" (UIModBrowser / WorkshopBrowserModule) to SteamKit2.
         IosModBrowserBackend.Install(tml, s_docsDir, s_hooks, s_ilHooks, Log);
+
+        // 12. In-game ImGui-style debug/mod menu (Insert key; full access in SP, item spawner only in MP).
+        IosDebugMenu.Install(tml, s_hooks, s_ilHooks, Log);
     }
 
     private static void InstallFnaResolutionHooks()
