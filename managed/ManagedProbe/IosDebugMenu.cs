@@ -16,6 +16,7 @@ namespace ManagedProbe;
 /// - IosDebugMenu.cs            (Core hooks, UI shell, Items, Player, World, NPCs, Buffs)
 /// - IosDebugMenu.ItemEditor.cs (Full Held/Slot Item Editor)
 /// - IosDebugMenu.Builder.cs    (World Brush, Box Fill/Excavate, Fishing Pond & Arena Presets)
+/// - IosDebugMenu.Tiles.cs      (Individual Tile Placer, Multi-Tile Stamp & Tile Inspector)
 /// </summary>
 public static partial class IosDebugMenu
 {
@@ -24,10 +25,11 @@ public static partial class IosDebugMenu
         Items = 0,
         Editor = 1,
         Build = 2,
-        Player = 3,
-        World = 4,
-        Npcs = 5,
-        Buffs = 6,
+        Tiles = 3,
+        Player = 4,
+        World = 5,
+        Npcs = 6,
+        Buffs = 7,
     }
 
     private enum SourceFilter
@@ -145,6 +147,7 @@ public static partial class IosDebugMenu
     private static bool s_prevD5Down;
     private static bool s_prevD6Down;
     private static bool s_prevD7Down;
+    private static bool s_prevD8Down;
     private static bool s_prevMouseLeft;
     private static bool s_prevMouseRight;
 
@@ -367,6 +370,7 @@ public static partial class IosDebugMenu
     private static object? s_keyD5;
     private static object? s_keyD6;
     private static object? s_keyD7;
+    private static object? s_keyD8;
 
     // Player members
     private static FieldInfo? s_plMouseInterfaceField;
@@ -849,6 +853,7 @@ public static partial class IosDebugMenu
         s_keyD5 = TryParseEnum(keysType, "D5");
         s_keyD6 = TryParseEnum(keysType, "D6");
         s_keyD7 = TryParseEnum(keysType, "D7");
+        s_keyD8 = TryParseEnum(keysType, "D8");
 
         s_vec2XField = vec2Type.GetField("X", BFI);
         s_vec2YField = vec2Type.GetField("Y", BFI);
@@ -1086,6 +1091,7 @@ public static partial class IosDebugMenu
 
         ResolveItemEditorHandles(s_itemType);
         ResolveBuilderHandles(tml);
+        ResolveTilePlacerHandles(tml);
 
         CompileFastRenderDelegates(spriteBatchType, tex2dType, rectType, vec2Type, colorType, spriteFxType, dynFontType, log);
         return s_drawRectFn != null && s_drawTextFn != null;
@@ -1354,6 +1360,7 @@ public static partial class IosDebugMenu
             s_draggingScroll = false;
             s_pendingCursorTeleport = false;
             ClearBuilderState();
+            ClearTilePlacerState();
             s_lastDrawMx = -1;
             s_lastDrawMy = -1;
             s_prevToggleDown = IsKeyDown(s_keyToggle);
@@ -1386,6 +1393,11 @@ public static partial class IosDebugMenu
                 s_pendingCursorTeleport = false;
                 SetToast("Click-Teleport cancelled");
             }
+            else if (IsTilePlacerToolActive() && !s_visible)
+            {
+                ClearTilePlacerState();
+                SetToast("Tile Placer deactivated");
+            }
             else if (IsBuilderToolActive() && !s_visible)
             {
                 ClearBuilderState();
@@ -1407,7 +1419,7 @@ public static partial class IosDebugMenu
             }
         }
 
-        // Ctrl+1..7 tab switch & Ctrl+F focus search while menu is open
+        // Ctrl+1..8 tab switch & Ctrl+F focus search while menu is open
         if (s_visible && IsCtrlOrCmdDown())
         {
             bool d1 = IsKeyDown(s_keyD1);
@@ -1417,19 +1429,21 @@ public static partial class IosDebugMenu
             bool d5 = IsKeyDown(s_keyD5);
             bool d6 = IsKeyDown(s_keyD6);
             bool d7 = IsKeyDown(s_keyD7);
+            bool d8 = IsKeyDown(s_keyD8);
             bool f = IsKeyDown(s_keyF);
 
             if (d1 && !s_prevD1Down) SwitchTab(DebugTab.Items);
             else if (d2 && !s_prevD2Down) SwitchTab(DebugTab.Editor);
             else if (d3 && !s_prevD3Down) SwitchTab(DebugTab.Build);
-            else if (d4 && !s_prevD4Down) SwitchTab(DebugTab.Player);
-            else if (d5 && !s_prevD5Down) SwitchTab(DebugTab.World);
-            else if (d6 && !s_prevD6Down) SwitchTab(DebugTab.Npcs);
-            else if (d7 && !s_prevD7Down) SwitchTab(DebugTab.Buffs);
+            else if (d4 && !s_prevD4Down) SwitchTab(DebugTab.Tiles);
+            else if (d5 && !s_prevD5Down) SwitchTab(DebugTab.Player);
+            else if (d6 && !s_prevD6Down) SwitchTab(DebugTab.World);
+            else if (d7 && !s_prevD7Down) SwitchTab(DebugTab.Npcs);
+            else if (d8 && !s_prevD8Down) SwitchTab(DebugTab.Buffs);
             else if (f && !s_prevFDown)
             {
                 CancelEditorFieldFocus();
-                if (s_tab != DebugTab.Items && s_tab != DebugTab.Npcs && s_tab != DebugTab.Buffs)
+                if (s_tab != DebugTab.Items && s_tab != DebugTab.Tiles && s_tab != DebugTab.Npcs && s_tab != DebugTab.Buffs)
                 {
                     s_tab = DebugTab.Items;
                 }
@@ -1444,6 +1458,7 @@ public static partial class IosDebugMenu
             s_prevD5Down = d5;
             s_prevD6Down = d6;
             s_prevD7Down = d7;
+            s_prevD8Down = d8;
             s_prevFDown = f;
         }
         else
@@ -1455,6 +1470,7 @@ public static partial class IosDebugMenu
             s_prevD5Down = false;
             s_prevD6Down = false;
             s_prevD7Down = false;
+            s_prevD8Down = false;
             s_prevFDown = false;
         }
 
@@ -1485,7 +1501,7 @@ public static partial class IosDebugMenu
                 s_plNoFallDmgField?.SetValue(player, true);
             }
 
-            if (s_pendingCursorTeleport || (IsBuilderToolActive() && !s_visible))
+            if (s_pendingCursorTeleport || ((IsBuilderToolActive() || IsTilePlacerToolActive()) && !s_visible))
             {
                 s_plMouseInterfaceField?.SetValue(player, true);
             }
@@ -1789,10 +1805,14 @@ public static partial class IosDebugMenu
                 return;
             }
 
-            // World-space Builder Brush / Box overlay (active when main menu is closed)
+            // World-space Tile Placer / Builder Brush / Box overlay (active when main menu is closed)
             if (!s_visible)
             {
-                if (IsBuilderToolActive())
+                if (IsTilePlacerToolActive())
+                {
+                    DrawTilePlacerWorldOverlay(spriteBatch, screenW, screenH, mx, my, leftDown, justLeft, justRight);
+                }
+                else if (IsBuilderToolActive())
                 {
                     DrawBuilderWorldOverlay(spriteBatch, screenW, screenH, mx, my, leftDown, justLeft, justRight);
                 }
@@ -1895,23 +1915,24 @@ public static partial class IosDebugMenu
                 return;
             }
 
-            // --- Tab Bar (7 Tabs: Items, Editor, Build, Player, World, NPCs, Buffs) ---
+            // --- Tab Bar (8 Tabs: Items, Editor, Build, Tiles, Player, World, NPCs, Buffs) ---
             int tabY = s_winY + TitleH;
             DrawFilledRect(spriteBatch, s_winX + 1, tabY, s_winW - 2, TabBarH, ColHeaderBg);
             DrawFilledRect(spriteBatch, s_winX + 1, tabY + TabBarH - 1, s_winW - 2, 1, ColBorder);
 
             int tx = s_winX + 8;
-            tx += DrawTabButton(spriteBatch, "Items", DebugTab.Items, tx, tabY + 4, 64, 22, mx, my, justLeft) + 5;
-            tx += DrawTabButton(spriteBatch, "Editor", DebugTab.Editor, tx, tabY + 4, 64, 22, mx, my, justLeft) + 5;
-            tx += DrawTabButton(spriteBatch, IsBuilderToolActive() ? "Build*" : "Build", DebugTab.Build, tx, tabY + 4, 64, 22, mx, my, justLeft) + 5;
-            tx += DrawTabButton(spriteBatch, "Player", DebugTab.Player, tx, tabY + 4, 64, 22, mx, my, justLeft) + 5;
-            tx += DrawTabButton(spriteBatch, "World", DebugTab.World, tx, tabY + 4, 64, 22, mx, my, justLeft) + 5;
-            tx += DrawTabButton(spriteBatch, "NPCs", DebugTab.Npcs, tx, tabY + 4, 60, 22, mx, my, justLeft) + 5;
-            DrawTabButton(spriteBatch, "Buffs", DebugTab.Buffs, tx, tabY + 4, 60, 22, mx, my, justLeft);
+            tx += DrawTabButton(spriteBatch, "Items", DebugTab.Items, tx, tabY + 4, 56, 22, mx, my, justLeft) + 4;
+            tx += DrawTabButton(spriteBatch, "Editor", DebugTab.Editor, tx, tabY + 4, 56, 22, mx, my, justLeft) + 4;
+            tx += DrawTabButton(spriteBatch, IsBuilderToolActive() ? "Build*" : "Build", DebugTab.Build, tx, tabY + 4, 54, 22, mx, my, justLeft) + 4;
+            tx += DrawTabButton(spriteBatch, IsTilePlacerToolActive() ? "Tiles*" : "Tiles", DebugTab.Tiles, tx, tabY + 4, 54, 22, mx, my, justLeft) + 4;
+            tx += DrawTabButton(spriteBatch, "Player", DebugTab.Player, tx, tabY + 4, 56, 22, mx, my, justLeft) + 4;
+            tx += DrawTabButton(spriteBatch, "World", DebugTab.World, tx, tabY + 4, 54, 22, mx, my, justLeft) + 4;
+            tx += DrawTabButton(spriteBatch, "NPCs", DebugTab.Npcs, tx, tabY + 4, 52, 22, mx, my, justLeft) + 4;
+            DrawTabButton(spriteBatch, "Buffs", DebugTab.Buffs, tx, tabY + 4, 52, 22, mx, my, justLeft);
 
             if (s_winW >= 720)
             {
-                DrawTextRight(spriteBatch, "Ctrl+F: Search | Ctrl+1-7: Tabs", s_winX + s_winW - 10, tabY + 7, ColMuted, 0.66f);
+                DrawTextRight(spriteBatch, "Ctrl+F: Search | Ctrl+1-8: Tabs", s_winX + s_winW - 10, tabY + 7, ColMuted, 0.66f);
             }
 
             // --- Body Content Area ---
@@ -1930,6 +1951,9 @@ public static partial class IosDebugMenu
                     break;
                 case DebugTab.Build:
                     DrawBuildTab(spriteBatch, bodyX, bodyY, bodyW, bodyH, mx, my, justLeft);
+                    break;
+                case DebugTab.Tiles:
+                    DrawTilesTab(spriteBatch, bodyX, bodyY, bodyW, bodyH, mx, my, leftDown, justLeft, justRight, scrollDelta);
                     break;
                 case DebugTab.Player:
                     DrawPlayerTab(spriteBatch, bodyX, bodyY, bodyW, bodyH, mx, my, justLeft);
@@ -1958,6 +1982,7 @@ public static partial class IosDebugMenu
                     DebugTab.Items => "L-Click: Spawn | Shift+L: Max | R-Click: x1 | R-Click Search: Clear",
                     DebugTab.Editor => "Click number to type (Enter applies) | Shift+Stepper: x10 | Auto-syncs MP",
                     DebugTab.Build => "Pick a Brush/Box tool -> menu closes so you can paint/drag right in world (Esc exits)",
+                    DebugTab.Tiles => "L-Click: Select | R-Click: Quick Place | Object/Stamp/Raw sync to MP server",
                     _ => "F10 / Esc: Close | Drag title bar to move | Drag bottom-right corner to resize",
                 };
             uint footCol = hasToast ? ColSpBadge : ColMuted;
@@ -2804,6 +2829,8 @@ public static partial class IosDebugMenu
         s_draggingScroll = false;
         s_pendingCursorTeleport = false;
         ClearBuilderState();
+        ClearTilePlacerState();
+        ClearTileCatalog();
         s_hoverItem = null;
         s_lastDrawMx = -1;
         s_lastDrawMy = -1;
@@ -3686,6 +3713,7 @@ public static partial class IosDebugMenu
         return s_tab switch
         {
             DebugTab.Items => s_itemSearch,
+            DebugTab.Tiles => s_tileSearch,
             DebugTab.Npcs => s_npcSearch,
             DebugTab.Buffs => s_buffSearch,
             _ => string.Empty,
@@ -3698,6 +3726,9 @@ public static partial class IosDebugMenu
         {
             case DebugTab.Items:
                 if (s_itemSearch != value) { s_itemSearch = value; s_itemScroll = 0; }
+                break;
+            case DebugTab.Tiles:
+                if (s_tileSearch != value) { s_tileSearch = value; s_tileScroll = 0; }
                 break;
             case DebugTab.Npcs:
                 if (s_npcSearch != value) { s_npcSearch = value; s_npcScroll = 0; }

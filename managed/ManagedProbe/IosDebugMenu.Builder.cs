@@ -252,6 +252,7 @@ public static partial class IosDebugMenu
             }
             else
             {
+                ClearTilePlacerState();
                 s_builderMode = mode;
                 s_boxDragging = false;
                 s_visible = false;
