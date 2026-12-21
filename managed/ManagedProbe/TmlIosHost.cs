@@ -795,7 +795,7 @@ public static class TmlIosHost
         IosModBrowserBackend.Install(tml, s_docsDir, s_hooks, s_ilHooks, Log);
 
         // 12. In-game ImGui-style debug/mod menu (F10 key; full SP & MP access).
-        IosDebugMenu.Install(tml, s_hooks, s_ilHooks, Log);
+        IosDebugMenu.Install(tml, s_hooks, s_ilHooks, Log, s_tmlDir);
     }
 
     private static void InstallFnaResolutionHooks()

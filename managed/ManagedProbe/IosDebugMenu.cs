@@ -558,10 +558,12 @@ public static partial class IosDebugMenu
         Assembly tml,
         List<Hook> hooks,
         List<ILHook> ilHooks,
-        Action<string> log)
+        Action<string> log,
+        string? saveDir = null)
     {
         if (s_installed) return;
         s_log = log;
+        SetPersistenceFallbackDir(saveDir);
 
         try
         {

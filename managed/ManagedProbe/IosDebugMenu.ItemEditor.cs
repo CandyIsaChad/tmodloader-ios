@@ -1033,9 +1033,12 @@ public static partial class IosDebugMenu
                 : field.FieldType == typeof(ushort) ? (ushort)Math.Clamp(v, 0, ushort.MaxValue)
                 : v;
             field.SetValue(item, boxed);
-            if (persist) RecordIntOverride(item, container, slot, key, v);
+            bool saved = persist && s_persistEnabled && RecordIntOverride(item, container, slot, key, v);
             SyncContainerSlotIfMp(container, slot, item);
-            SetToast($"{label} -> {v}{(persist && s_persistEnabled ? " [Saved]" : "")}");
+            string tag = (persist && s_persistEnabled)
+                ? (saved ? " [Saved]" : $" [SAVE ERR: {GetLastPersistErrorShort()}]")
+                : "";
+            SetToast($"{label} -> {v}{tag}");
         });
     }
 
@@ -1152,9 +1155,12 @@ public static partial class IosDebugMenu
             if (field == null) return;
             float clamped = Math.Clamp(v, min, max);
             field.SetValue(item, clamped);
-            RecordFloatOverride(item, container, slot, key, clamped);
+            bool saved = s_persistEnabled && RecordFloatOverride(item, container, slot, key, clamped);
             SyncContainerSlotIfMp(container, slot, item);
-            SetToast($"{label} -> {clamped:0.##}{(s_persistEnabled ? " [Saved]" : "")}");
+            string tag = s_persistEnabled
+                ? (saved ? " [Saved]" : $" [SAVE ERR: {GetLastPersistErrorShort()}]")
+                : "";
+            SetToast($"{label} -> {clamped:0.##}{tag}");
         }
 
         string shownLbl = modified ? $"*{label}" : label;
@@ -1223,36 +1229,38 @@ public static partial class IosDebugMenu
             int newUse = Math.Clamp(Math.Min(curUse, 6), 1, 6);
             int newAnim = Math.Clamp(Math.Min(curAnim, 6), 1, 6);
 
-            if (curDmg > 0)
-            {
-                int nd = Math.Max(curDmg * 5, 500);
-                s_itemDamageField?.SetValue(item, nd);
-                RecordIntOverride(item, container, slot, "damage", nd);
-            }
-            s_itemCritField?.SetValue(item, 100);
-            RecordIntOverride(item, container, slot, "crit", 100);
-            s_itemUseTimeField?.SetValue(item, newUse);
-            RecordIntOverride(item, container, slot, "useTime", newUse);
-            s_itemUseAnimField?.SetValue(item, newAnim);
-            RecordIntOverride(item, container, slot, "useAnimation", newAnim);
-            s_itemAutoReuseField?.SetValue(item, true);
-            RecordBoolOverride(item, container, slot, "autoReuse", true);
-            s_itemManaField?.SetValue(item, 0);
-            RecordIntOverride(item, container, slot, "mana", 0);
-            s_itemConsumableField?.SetValue(item, false);
-            RecordBoolOverride(item, container, slot, "consumable", false);
-
+            int nd = curDmg > 0 ? Math.Max(curDmg * 5, 500) : 0;
             int curPick = (int)(s_itemPickField?.GetValue(item) ?? 0);
-            if (curPick > 0)
+            int np = curPick > 0 ? Math.Max(curPick, 500) : 0;
+
+            if (curDmg > 0) s_itemDamageField?.SetValue(item, nd);
+            s_itemCritField?.SetValue(item, 100);
+            s_itemUseTimeField?.SetValue(item, newUse);
+            s_itemUseAnimField?.SetValue(item, newAnim);
+            s_itemAutoReuseField?.SetValue(item, true);
+            s_itemManaField?.SetValue(item, 0);
+            s_itemConsumableField?.SetValue(item, false);
+            if (curPick > 0) s_itemPickField?.SetValue(item, np);
+
+            bool saved = false;
+            if (s_persistEnabled)
             {
-                int np = Math.Max(curPick, 500);
-                s_itemPickField?.SetValue(item, np);
-                RecordIntOverride(item, container, slot, "pick", np);
+                if (curDmg > 0) saved |= RecordIntOverride(item, container, slot, "damage", nd);
+                saved |= RecordIntOverride(item, container, slot, "crit", 100);
+                saved |= RecordIntOverride(item, container, slot, "useTime", newUse);
+                saved |= RecordIntOverride(item, container, slot, "useAnimation", newAnim);
+                saved |= RecordBoolOverride(item, container, slot, "autoReuse", true);
+                saved |= RecordIntOverride(item, container, slot, "mana", 0);
+                saved |= RecordBoolOverride(item, container, slot, "consumable", false);
+                if (curPick > 0) saved |= RecordIntOverride(item, container, slot, "pick", np);
             }
 
             SyncContainerSlotIfMp(container, slot, item);
             PlayGrabSound();
-            SetToast($"Applied OP Preset{(s_persistEnabled ? " [Saved]" : "")}!");
+            string tag = s_persistEnabled
+                ? (saved ? " [Saved]" : $" [SAVE ERR: {GetLastPersistErrorShort()}]")
+                : "";
+            SetToast($"Applied OP Preset{tag}!");
         }
         catch (Exception ex)
         {

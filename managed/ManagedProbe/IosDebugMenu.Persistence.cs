@@ -24,7 +24,7 @@ public static partial class IosDebugMenu
         Bank4 = 9,      // player.bank4.item[0..39] (Void Vault)
     }
 
-    private sealed class ItemOverrideRecord
+    public sealed class ItemOverrideRecord
     {
         public string Container { get; set; } = nameof(EditorContainer.Inventory);
         public int Slot { get; set; }
@@ -60,7 +60,7 @@ public static partial class IosDebugMenu
         }
     }
 
-    private sealed class OverrideFileDto
+    public sealed class OverrideFileDto
     {
         public int Version { get; set; } = 1;
         public string PlayerName { get; set; } = string.Empty;
@@ -73,6 +73,20 @@ public static partial class IosDebugMenu
         PropertyNameCaseInsensitive = true,
     };
 
+    private static readonly EditorContainer[] s_allPersistContainers =
+    {
+        EditorContainer.Armor,
+        EditorContainer.Inventory,
+        EditorContainer.MiscEquips,
+        EditorContainer.Dye,
+        EditorContainer.MiscDyes,
+        EditorContainer.Bank1,
+        EditorContainer.Bank2,
+        EditorContainer.Bank3,
+        EditorContainer.Bank4,
+        EditorContainer.Trash,
+    };
+
     // Tracks overrides directly on live Terraria.Item instances so moving/equipping an edited item
     // automatically carries its saved edits to its new slot (via reference identity)!
     private static readonly ConditionalWeakTable<object, ItemOverrideRecord> s_liveOverrides = new();
@@ -81,12 +95,15 @@ public static partial class IosDebugMenu
     private static readonly object s_persistLock = new();
 
     private static bool s_persistEnabled = true;
+    private static string s_fallbackSaveDir = string.Empty;
     private static string s_persistPlayerName = string.Empty;
     private static string s_persistFilePath = string.Empty;
+    private static string s_lastPersistError = string.Empty;
+    private static WeakReference<object>? s_persistLastPlayerRef;
     private static bool s_persistLoadedForSession;
-    private static int s_persistReapplyPass;
-    private static long s_persistNextReapplyMs;
-    private static long s_persistNextScanMs;
+    private static bool s_persistLoggedFirstSave;
+    private static long s_persistNextCheckMs;
+    private static long s_persistNextRelocateMs;
     private static bool s_persistHooksInstalled;
     private static bool s_persistDirty;
 
@@ -95,6 +112,12 @@ public static partial class IosDebugMenu
     private static PropertyInfo? s_mainSavePathProp;
     private static FieldInfo? s_mainPlayerPathField;
     private static PropertyInfo? s_mainPlayerPathProp;
+    private static FieldInfo? s_mainActivePlayerFileField;
+    private static PropertyInfo? s_mainActivePlayerFileProp;
+    private static PropertyInfo? s_pfdPathProp;
+    private static FieldInfo? s_pfdPathField;
+    private static PropertyInfo? s_pfdIsCloudProp;
+    private static FieldInfo? s_pfdIsCloudField;
 
     private static FieldInfo? s_plNameField;
     private static FieldInfo? s_plArmorField;
@@ -119,6 +142,20 @@ public static partial class IosDebugMenu
     private static int s_netSlotTrash = 179;
     private static int s_netSlotBank3_0 = 180;
     private static int s_netSlotBank4_0 = 220;
+
+    private static void SetPersistenceFallbackDir(string? saveDir)
+    {
+        if (!string.IsNullOrWhiteSpace(saveDir))
+        {
+            s_fallbackSaveDir = saveDir;
+        }
+    }
+
+    private static string GetLastPersistErrorShort()
+    {
+        if (string.IsNullOrEmpty(s_lastPersistError)) return "err";
+        return s_lastPersistError.Length > 28 ? s_lastPersistError[..28] : s_lastPersistError;
+    }
 
     private static void InstallPersistenceHooks(Assembly tml, List<Hook> hooks, List<ILHook> ilHooks, Action<string> log)
     {
@@ -153,7 +190,7 @@ public static partial class IosDebugMenu
             }
 
             s_persistHooksInstalled = true;
-            log("[DebugMenu] Item override persistence hooks installed (per-character sidecar JSON).");
+            log($"[DebugMenu] Item override persistence hooks installed (enterWorld={enterWorld != null}, savePlayer={savePlayer != null}, fields={s_overrideFieldMap.Count}, fallback={s_fallbackSaveDir}).");
         }
         catch (Exception ex)
         {
@@ -172,6 +209,17 @@ public static partial class IosDebugMenu
             s_mainSavePathProp = s_mainType.GetProperty("SavePath", BF);
             s_mainPlayerPathField = s_mainType.GetField("PlayerPath", BF);
             s_mainPlayerPathProp = s_mainType.GetProperty("PlayerPath", BF);
+            s_mainActivePlayerFileField = s_mainType.GetField("ActivePlayerFileData", BF);
+            s_mainActivePlayerFileProp = s_mainType.GetProperty("ActivePlayerFileData", BF);
+
+            Type? pfdType = s_mainActivePlayerFileProp?.PropertyType ?? s_mainActivePlayerFileField?.FieldType;
+            if (pfdType != null)
+            {
+                s_pfdPathProp = pfdType.GetProperty("Path", BFI | BindingFlags.FlattenHierarchy);
+                s_pfdPathField = pfdType.GetField("Path", BFI | BindingFlags.FlattenHierarchy);
+                s_pfdIsCloudProp = pfdType.GetProperty("IsCloudSave", BFI | BindingFlags.FlattenHierarchy);
+                s_pfdIsCloudField = pfdType.GetField("IsCloudSave", BFI | BindingFlags.FlattenHierarchy);
+            }
         }
 
         if (s_playerType != null)
@@ -425,16 +473,16 @@ public static partial class IosDebugMenu
     }
 
     // =========================================================================
-    // Session Lifecycle, Auto-Apply & Slot-Move Tracking
+    // Session Lifecycle, Continuous Field Enforcement & Slot-Move Tracking
     // =========================================================================
     private static void ResetPersistenceSession()
     {
         lock (s_persistLock)
         {
             s_persistLoadedForSession = false;
-            s_persistReapplyPass = 0;
-            s_persistNextReapplyMs = 0;
-            s_persistNextScanMs = 0;
+            s_persistLastPlayerRef = null;
+            s_persistNextCheckMs = 0;
+            s_persistNextRelocateMs = 0;
             s_persistPlayerName = string.Empty;
             s_persistFilePath = string.Empty;
             s_savedOverrides.Clear();
@@ -447,9 +495,9 @@ public static partial class IosDebugMenu
         lock (s_persistLock)
         {
             s_persistLoadedForSession = false;
-            s_persistReapplyPass = 0;
-            s_persistNextReapplyMs = 0;
-            s_persistNextScanMs = Environment.TickCount64 + 2500;
+            s_persistLastPlayerRef = null;
+            s_persistNextCheckMs = 0;
+            s_persistNextRelocateMs = Environment.TickCount64 + 6000;
         }
     }
 
@@ -490,36 +538,37 @@ public static partial class IosDebugMenu
         string playerName = (s_plNameField?.GetValue(player) as string) ?? string.Empty;
         if (string.IsNullOrWhiteSpace(playerName)) return;
 
+        bool playerInstanceChanged = s_persistLastPlayerRef == null ||
+                                     !s_persistLastPlayerRef.TryGetTarget(out object? lastPlayer) ||
+                                     !ReferenceEquals(lastPlayer, player);
+
         long now = Environment.TickCount64;
 
-        // Pass 0: Load & apply right when entering world (or switching characters)
-        if (!s_persistLoadedForSession || !string.Equals(s_persistPlayerName, playerName, StringComparison.Ordinal))
+        // Pass 0: Load & apply right when entering world, switching characters, or Player instance changes
+        if (!s_persistLoadedForSession || playerInstanceChanged ||
+            !string.Equals(s_persistPlayerName, playerName, StringComparison.Ordinal))
         {
             LoadAndApplyOverrides(player, playerName);
             s_persistLoadedForSession = true;
-            s_persistReapplyPass = IsMultiplayer() ? 1 : 99;
-            s_persistNextReapplyMs = now + 1800;
-            s_persistNextScanMs = now + 3000;
+            s_persistLastPlayerRef = new WeakReference<object>(player);
+            s_persistNextCheckMs = now + 750;
+            s_persistNextRelocateMs = now + 6000;
             return;
         }
 
-        // MP safety re-apply passes in case SSC / delayed SyncEquipment replaced items during join
-        if (IsMultiplayer() && s_persistReapplyPass <= 2 && now >= s_persistNextReapplyMs)
+        // Ongoing enforcement & slot-move tracking (runs every 1.2s in BOTH SP & MP!).
+        // Catches delayed server SyncEquipment / SSC packets AND in-place SetDefaults resets!
+        if (s_persistEnabled && s_savedOverrides.Count > 0 && now >= s_persistNextCheckMs)
         {
-            int reapplied = ReapplySavedOverrides(player, syncMp: true);
-            s_persistReapplyPass++;
-            s_persistNextReapplyMs = now + 2200;
-            if (reapplied > 0)
-            {
-                SetToast($"Restored {reapplied} persisted item edit(s)");
-            }
-        }
-
-        // Periodically detect if the player moved/equipped any tracked edited item to a new slot
-        if (s_savedOverrides.Count > 0 && now >= s_persistNextScanMs)
-        {
-            s_persistNextScanMs = now + 1800;
+            s_persistNextCheckMs = now + 1200;
             RescanTrackedItemLocations();
+            bool allowRelocate = now <= s_persistNextRelocateMs;
+            int restored = EnforceSavedOverrides(player, allowRelocate, syncMp: IsMultiplayer());
+            if (restored > 0)
+            {
+                s_log?.Invoke($"[DebugMenu] Re-enforced {restored} persisted item override(s) for '{playerName}'.");
+                SetToast($"Restored {restored} persisted item edit(s)");
+            }
             if (s_persistDirty)
             {
                 SaveOverridesToDisk();
@@ -527,38 +576,115 @@ public static partial class IosDebugMenu
         }
     }
 
-    private static string ResolveOverrideFilePath(string playerName)
+    private static string SanitizeFileName(string playerName)
     {
-        string? playerDir = (s_mainPlayerPathProp?.GetValue(null) as string)
-            ?? (s_mainPlayerPathField?.GetValue(null) as string);
-        if (string.IsNullOrWhiteSpace(playerDir))
+        char[] invalid = Path.GetInvalidFileNameChars();
+        string safe = new string(playerName.Select(c => invalid.Contains(c) ? '_' : c).ToArray()).Trim();
+        return string.IsNullOrWhiteSpace(safe) ? "Player" : safe;
+    }
+
+    private static List<string> GetCandidateOverrideFilePaths(string playerName)
+    {
+        string fileName = $"{SanitizeFileName(playerName)}.iosoverrides.json";
+        var paths = new List<string>(5);
+
+        void AddDir(string? dir)
         {
-            string? savePath = (s_mainSavePathProp?.GetValue(null) as string)
-                ?? (s_mainSavePathField?.GetValue(null) as string);
-            if (!string.IsNullOrWhiteSpace(savePath))
+            if (string.IsNullOrWhiteSpace(dir)) return;
+            try
             {
-                playerDir = Path.Combine(savePath, "Players");
+                string full = Path.Combine(dir, fileName);
+                if (!paths.Contains(full, StringComparer.Ordinal))
+                {
+                    paths.Add(full);
+                }
+            }
+            catch { }
+        }
+
+        // 1. Exact directory of the active non-cloud .plr file
+        try
+        {
+            object? pfd = s_mainActivePlayerFileProp?.GetValue(null) ?? s_mainActivePlayerFileField?.GetValue(null);
+            if (pfd != null)
+            {
+                bool isCloud = (bool)(s_pfdIsCloudProp?.GetValue(pfd) ?? s_pfdIsCloudField?.GetValue(pfd) ?? false);
+                string? plrPath = (s_pfdPathProp?.GetValue(pfd) as string) ?? (s_pfdPathField?.GetValue(pfd) as string);
+                if (!isCloud && !string.IsNullOrWhiteSpace(plrPath))
+                {
+                    AddDir(Path.GetDirectoryName(plrPath));
+                }
             }
         }
-        if (string.IsNullOrWhiteSpace(playerDir)) return string.Empty;
+        catch { }
 
-        char[] invalid = Path.GetInvalidFileNameChars();
-        string safe = new string(playerName.Select(c => invalid.Contains(c) ? '_' : c).ToArray());
-        if (string.IsNullOrWhiteSpace(safe)) safe = "Player";
-        return Path.Combine(playerDir, $"{safe}.iosoverrides.json");
+        // 2. Main.PlayerPath
+        try
+        {
+            AddDir((s_mainPlayerPathProp?.GetValue(null) as string) ?? (s_mainPlayerPathField?.GetValue(null) as string));
+        }
+        catch { }
+
+        // 3. Main.SavePath/Players
+        try
+        {
+            string? sp = (s_mainSavePathProp?.GetValue(null) as string) ?? (s_mainSavePathField?.GetValue(null) as string);
+            if (!string.IsNullOrWhiteSpace(sp)) AddDir(Path.Combine(sp, "Players"));
+        }
+        catch { }
+
+        // 4. Host-provided tModLoader save directory
+        if (!string.IsNullOrWhiteSpace(s_fallbackSaveDir))
+        {
+            AddDir(Path.Combine(s_fallbackSaveDir, "Players"));
+        }
+
+        // 5. Current working directory fallback
+        try
+        {
+            AddDir(Path.Combine(Environment.CurrentDirectory, "Players"));
+        }
+        catch { }
+
+        return paths;
+    }
+
+    private static string ResolveOverrideFilePath(string playerName, bool preferExisting)
+    {
+        List<string> candidates = GetCandidateOverrideFilePaths(playerName);
+        if (candidates.Count == 0) return string.Empty;
+
+        if (preferExisting)
+        {
+            foreach (string p in candidates)
+            {
+                try
+                {
+                    if (File.Exists(p)) return p;
+                }
+                catch { }
+            }
+        }
+        return candidates[0];
     }
 
     private static void LoadAndApplyOverrides(object player, string playerName)
     {
+        string loadedPath;
+        int loadedCount = 0;
+
         lock (s_persistLock)
         {
             s_persistPlayerName = playerName;
-            s_persistFilePath = ResolveOverrideFilePath(playerName);
+            s_persistFilePath = ResolveOverrideFilePath(playerName, preferExisting: true);
+            loadedPath = s_persistFilePath;
             s_savedOverrides.Clear();
             s_persistDirty = false;
+            s_lastPersistError = string.Empty;
 
             if (string.IsNullOrEmpty(s_persistFilePath) || !File.Exists(s_persistFilePath))
             {
+                s_log?.Invoke($"[DebugMenu] LoadOverrides: none found for '{playerName}' (target='{s_persistFilePath}').");
                 return;
             }
 
@@ -576,30 +702,71 @@ public static partial class IosDebugMenu
                         }
                     }
                 }
+                loadedCount = s_savedOverrides.Count;
             }
             catch (Exception ex)
             {
+                s_lastPersistError = ex.Message;
                 s_log?.Invoke($"[DebugMenu] Failed to load item overrides from '{s_persistFilePath}': {ex.Message}");
                 return;
             }
         }
 
-        int applied = ReapplySavedOverrides(player, syncMp: IsMultiplayer());
+        int applied = s_persistEnabled
+            ? EnforceSavedOverrides(player, allowRelocate: true, syncMp: IsMultiplayer())
+            : 0;
+        if (s_persistDirty)
+        {
+            SaveOverridesToDisk();
+        }
+        s_log?.Invoke($"[DebugMenu] LoadOverrides: path='{loadedPath}', loaded={loadedCount}, applied={applied}, mp={IsMultiplayer()}.");
         if (applied > 0)
         {
-            s_log?.Invoke($"[DebugMenu] Restored {applied} persisted item override(s) for '{playerName}'.");
             SetToast($"Restored {applied} persisted item edit(s)");
         }
     }
 
-    private static int ReapplySavedOverrides(object player, bool syncMp)
+    private static bool RecordMatchesItem(object item, ItemOverrideRecord rec)
     {
-        if (s_persistReapplyPass > 0)
+        foreach (var kv in rec.Ints)
         {
-            RescanTrackedItemLocations();
+            if (!s_overrideFieldMap.TryGetValue(kv.Key, out FieldInfo? f) || f == null) continue;
+            try
+            {
+                int cur = Convert.ToInt32(f.GetValue(item) ?? 0);
+                int expected = f.FieldType == typeof(byte) ? Math.Clamp(kv.Value, 0, 255)
+                    : f.FieldType == typeof(short) ? Math.Clamp(kv.Value, short.MinValue, short.MaxValue)
+                    : f.FieldType == typeof(ushort) ? Math.Clamp(kv.Value, 0, ushort.MaxValue)
+                    : kv.Value;
+                if (cur != expected) return false;
+            }
+            catch { }
         }
+        foreach (var kv in rec.Floats)
+        {
+            if (!s_overrideFieldMap.TryGetValue(kv.Key, out FieldInfo? f) || f == null) continue;
+            try
+            {
+                float cur = Convert.ToSingle(f.GetValue(item) ?? 0f);
+                if (MathF.Abs(cur - kv.Value) > 0.001f) return false;
+            }
+            catch { }
+        }
+        foreach (var kv in rec.Bools)
+        {
+            if (!s_overrideFieldMap.TryGetValue(kv.Key, out FieldInfo? f) || f == null) continue;
+            try
+            {
+                bool cur = (bool)(f.GetValue(item) ?? false);
+                if (cur != kv.Value) return false;
+            }
+            catch { }
+        }
+        return true;
+    }
 
-        int applied = 0;
+    private static int EnforceSavedOverrides(object player, bool allowRelocate, bool syncMp)
+    {
         List<ItemOverrideRecord> snapshot;
         lock (s_persistLock)
         {
@@ -607,27 +774,116 @@ public static partial class IosDebugMenu
             snapshot = new List<ItemOverrideRecord>(s_savedOverrides);
         }
 
+        var claimed = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        var unmatched = new List<ItemOverrideRecord>();
+        int applied = 0;
+
+        // Pass 1: exact (Container, Slot) match + actual field-value verification
         foreach (ItemOverrideRecord rec in snapshot)
         {
             if (!Enum.TryParse(rec.Container, ignoreCase: true, out EditorContainer container)) continue;
             object? item = GetContainerItem(player, container, rec.Slot);
-            if (item == null) continue;
-
-            if (s_persistReapplyPass > 0 && s_liveOverrides.TryGetValue(item, out ItemOverrideRecord? existing) &&
-                ReferenceEquals(existing, rec))
+            if (item == null || !string.Equals(GetItemKey(item), rec.ItemKey, StringComparison.Ordinal))
             {
+                unmatched.Add(rec);
                 continue;
             }
 
-            string liveKey = GetItemKey(item);
-            if (!string.Equals(liveKey, rec.ItemKey, StringComparison.Ordinal)) continue;
-
-            ApplyRecordToItem(item, rec);
-            s_liveOverrides.AddOrUpdate(item, rec);
-            if (syncMp) SyncContainerSlotIfMp(container, rec.Slot, item);
-            applied++;
+            claimed.Add(item);
+            bool attached = s_liveOverrides.TryGetValue(item, out ItemOverrideRecord? ex) && ReferenceEquals(ex, rec);
+            bool matches = RecordMatchesItem(item, rec);
+            if (!matches || !attached)
+            {
+                ApplyRecordToItem(item, rec);
+                s_liveOverrides.AddOrUpdate(item, rec);
+                if (!matches)
+                {
+                    if (syncMp) SyncContainerSlotIfMp(container, rec.Slot, item);
+                    applied++;
+                }
+            }
         }
+
+        // Pass 2: if a saved item shifted slots (e.g. equipped/moved right before crash or quit), find an unclaimed match!
+        if (allowRelocate && unmatched.Count > 0)
+        {
+            foreach (ItemOverrideRecord rec in unmatched)
+            {
+                if (TryRelocateAndApply(player, rec, claimed, syncMp))
+                {
+                    applied++;
+                }
+            }
+        }
+
         return applied;
+    }
+
+    private static bool TryRelocateAndApply(
+        object player,
+        ItemOverrideRecord rec,
+        HashSet<object> claimed,
+        bool syncMp)
+    {
+        bool hasPref = Enum.TryParse(rec.Container, ignoreCase: true, out EditorContainer prefContainer);
+
+        bool TryContainer(EditorContainer c)
+        {
+            if (c == EditorContainer.Trash)
+            {
+                object? t = s_plTrashItemField?.GetValue(player);
+                if (t == null || claimed.Contains(t)) return false;
+                if (!string.Equals(GetItemKey(t), rec.ItemKey, StringComparison.Ordinal)) return false;
+
+                BindRelocated(t, c, 0, rec, claimed, syncMp);
+                return true;
+            }
+
+            Array? arr = GetContainerArray(player, c);
+            if (arr == null) return false;
+            int max = c == EditorContainer.Inventory ? Math.Min(58, arr.Length) : arr.Length;
+            for (int i = 0; i < max; i++)
+            {
+                object? t = arr.GetValue(i);
+                if (t == null || claimed.Contains(t)) continue;
+                if (!string.Equals(GetItemKey(t), rec.ItemKey, StringComparison.Ordinal)) continue;
+
+                BindRelocated(t, c, i, rec, claimed, syncMp);
+                return true;
+            }
+            return false;
+        }
+
+        if (hasPref && TryContainer(prefContainer)) return true;
+        foreach (EditorContainer c in s_allPersistContainers)
+        {
+            if (hasPref && c == prefContainer) continue;
+            if (TryContainer(c)) return true;
+        }
+        return false;
+    }
+
+    private static void BindRelocated(
+        object item,
+        EditorContainer newContainer,
+        int newSlot,
+        ItemOverrideRecord rec,
+        HashSet<object> claimed,
+        bool syncMp)
+    {
+        string oldLoc = $"{rec.Container}:{rec.Slot}";
+        lock (s_persistLock)
+        {
+            rec.Container = newContainer.ToString();
+            rec.Slot = newSlot;
+            rec.ItemName = GetItemDisplayNameSafe(item);
+            s_persistDirty = true;
+        }
+        ApplyRecordToItem(item, rec);
+        s_liveOverrides.AddOrUpdate(item, rec);
+        claimed.Add(item);
+        if (syncMp) SyncContainerSlotIfMp(newContainer, newSlot, item);
+        s_log?.Invoke($"[DebugMenu] Relocated override '{rec.ItemName}' ({rec.ItemKey}) {oldLoc} -> {newContainer}:{newSlot}.");
     }
 
     private static void ApplyRecordToItem(object item, ItemOverrideRecord rec)
@@ -663,23 +919,9 @@ public static partial class IosDebugMenu
         if (player == null) return;
 
         bool moved = false;
-        EditorContainer[] containers =
-        {
-            EditorContainer.Inventory,
-            EditorContainer.Armor,
-            EditorContainer.Dye,
-            EditorContainer.MiscEquips,
-            EditorContainer.MiscDyes,
-            EditorContainer.Bank1,
-            EditorContainer.Bank2,
-            EditorContainer.Bank3,
-            EditorContainer.Bank4,
-            EditorContainer.Trash,
-        };
-
         lock (s_persistLock)
         {
-            foreach (EditorContainer c in containers)
+            foreach (EditorContainer c in s_allPersistContainers)
             {
                 if (c == EditorContainer.Trash)
                 {
@@ -718,17 +960,39 @@ public static partial class IosDebugMenu
         }
     }
 
-    private static void SaveOverridesToDisk()
+    private static void EnsurePlayerIdentityForSave()
+    {
+        if (!string.IsNullOrWhiteSpace(s_persistPlayerName)) return;
+        object? player = s_mainLocalPlayerProp?.GetValue(null);
+        string name = (player != null ? s_plNameField?.GetValue(player) as string : null) ?? string.Empty;
+        if (!string.IsNullOrWhiteSpace(name))
+        {
+            s_persistPlayerName = name;
+            s_persistFilePath = ResolveOverrideFilePath(name, preferExisting: false);
+        }
+    }
+
+    private static bool SaveOverridesToDisk()
     {
         lock (s_persistLock)
         {
             s_persistDirty = false;
+            EnsurePlayerIdentityForSave();
+
             if (string.IsNullOrEmpty(s_persistFilePath))
             {
-                if (string.IsNullOrWhiteSpace(s_persistPlayerName)) return;
-                s_persistFilePath = ResolveOverrideFilePath(s_persistPlayerName);
+                if (string.IsNullOrWhiteSpace(s_persistPlayerName))
+                {
+                    s_lastPersistError = "no player name";
+                    return false;
+                }
+                s_persistFilePath = ResolveOverrideFilePath(s_persistPlayerName, preferExisting: false);
             }
-            if (string.IsNullOrEmpty(s_persistFilePath)) return;
+            if (string.IsNullOrEmpty(s_persistFilePath))
+            {
+                s_lastPersistError = "no save path";
+                return false;
+            }
 
             try
             {
@@ -738,7 +1002,8 @@ public static partial class IosDebugMenu
                 if (s_savedOverrides.Count == 0)
                 {
                     if (File.Exists(s_persistFilePath)) File.Delete(s_persistFilePath);
-                    return;
+                    s_lastPersistError = string.Empty;
+                    return true;
                 }
 
                 var dto = new OverrideFileDto
@@ -751,10 +1016,20 @@ public static partial class IosDebugMenu
                 string tmp = s_persistFilePath + ".tmp";
                 File.WriteAllText(tmp, json);
                 File.Move(tmp, s_persistFilePath, overwrite: true);
+                s_lastPersistError = string.Empty;
+
+                if (!s_persistLoggedFirstSave)
+                {
+                    s_persistLoggedFirstSave = true;
+                    s_log?.Invoke($"[DebugMenu] Saved {s_savedOverrides.Count} item override(s) -> '{s_persistFilePath}'.");
+                }
+                return true;
             }
             catch (Exception ex)
             {
-                s_log?.Invoke($"[DebugMenu] Failed to save item overrides: {ex.Message}");
+                s_lastPersistError = ex.Message;
+                s_log?.Invoke($"[DebugMenu] Failed to save item overrides to '{s_persistFilePath}': {ex.Message}");
+                return false;
             }
         }
     }
@@ -795,6 +1070,7 @@ public static partial class IosDebugMenu
 
         lock (s_persistLock)
         {
+            EnsurePlayerIdentityForSave();
             rec.Container = container.ToString();
             rec.Slot = slot;
             rec.ItemKey = GetItemKey(item);
@@ -802,7 +1078,6 @@ public static partial class IosDebugMenu
 
             if (!s_savedOverrides.Contains(rec))
             {
-                // Replace any older saved entry targeting this exact slot
                 s_savedOverrides.RemoveAll(r => r.Container == rec.Container && r.Slot == rec.Slot);
                 s_savedOverrides.Add(rec);
             }
@@ -810,28 +1085,28 @@ public static partial class IosDebugMenu
         return rec;
     }
 
-    private static void RecordIntOverride(object item, EditorContainer container, int slot, string fieldKey, int value)
+    private static bool RecordIntOverride(object item, EditorContainer container, int slot, string fieldKey, int value)
     {
-        if (!s_persistEnabled || !s_overrideFieldMap.ContainsKey(fieldKey)) return;
+        if (!s_persistEnabled || !s_overrideFieldMap.ContainsKey(fieldKey)) return false;
         ItemOverrideRecord rec = GetOrCreateOverride(item, container, slot);
         rec.Ints[fieldKey] = value;
-        SaveOverridesToDisk();
+        return SaveOverridesToDisk();
     }
 
-    private static void RecordFloatOverride(object item, EditorContainer container, int slot, string fieldKey, float value)
+    private static bool RecordFloatOverride(object item, EditorContainer container, int slot, string fieldKey, float value)
     {
-        if (!s_persistEnabled || !s_overrideFieldMap.ContainsKey(fieldKey)) return;
+        if (!s_persistEnabled || !s_overrideFieldMap.ContainsKey(fieldKey)) return false;
         ItemOverrideRecord rec = GetOrCreateOverride(item, container, slot);
         rec.Floats[fieldKey] = value;
-        SaveOverridesToDisk();
+        return SaveOverridesToDisk();
     }
 
-    private static void RecordBoolOverride(object item, EditorContainer container, int slot, string fieldKey, bool value)
+    private static bool RecordBoolOverride(object item, EditorContainer container, int slot, string fieldKey, bool value)
     {
-        if (!s_persistEnabled || !s_overrideFieldMap.ContainsKey(fieldKey)) return;
+        if (!s_persistEnabled || !s_overrideFieldMap.ContainsKey(fieldKey)) return false;
         ItemOverrideRecord rec = GetOrCreateOverride(item, container, slot);
         rec.Bools[fieldKey] = value;
-        SaveOverridesToDisk();
+        return SaveOverridesToDisk();
     }
 
     private static void CloneOverrideIfPresent(object sourceItem, object clonedItem, EditorContainer destContainer, int destSlot)
@@ -841,6 +1116,7 @@ public static partial class IosDebugMenu
         s_liveOverrides.AddOrUpdate(clonedItem, copy);
         lock (s_persistLock)
         {
+            EnsurePlayerIdentityForSave();
             s_savedOverrides.RemoveAll(r => r.Container == copy.Container && r.Slot == copy.Slot);
             s_savedOverrides.Add(copy);
         }
@@ -869,14 +1145,7 @@ public static partial class IosDebugMenu
         {
             if (player != null)
             {
-                EditorContainer[] all =
-                {
-                    EditorContainer.Inventory, EditorContainer.Armor, EditorContainer.Dye,
-                    EditorContainer.MiscEquips, EditorContainer.MiscDyes,
-                    EditorContainer.Bank1, EditorContainer.Bank2, EditorContainer.Bank3, EditorContainer.Bank4,
-                    EditorContainer.Trash
-                };
-                foreach (EditorContainer c in all)
+                foreach (EditorContainer c in s_allPersistContainers)
                 {
                     if (c == EditorContainer.Trash)
                     {
