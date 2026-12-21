@@ -36,11 +36,11 @@ public static partial class IosDebugMenu
 
         public bool IsEmpty => Ints.Count == 0 && Floats.Count == 0 && Bools.Count == 0;
 
-        public ItemOverrideRecord CloneFor(EditorContainer container, int slot, string itemKey, string itemName)
+        public ItemOverrideRecord CloneFor(string container, int slot, string itemKey, string itemName)
         {
             return new ItemOverrideRecord
             {
-                Container = container.ToString(),
+                Container = container,
                 Slot = slot,
                 ItemKey = itemKey,
                 ItemName = itemName,
@@ -1112,7 +1112,7 @@ public static partial class IosDebugMenu
     private static void CloneOverrideIfPresent(object sourceItem, object clonedItem, EditorContainer destContainer, int destSlot)
     {
         if (!s_liveOverrides.TryGetValue(sourceItem, out ItemOverrideRecord? src) || src.IsEmpty) return;
-        ItemOverrideRecord copy = src.CloneFor(destContainer, destSlot, GetItemKey(clonedItem), GetItemDisplayNameSafe(clonedItem));
+        ItemOverrideRecord copy = src.CloneFor(destContainer.ToString(), destSlot, GetItemKey(clonedItem), GetItemDisplayNameSafe(clonedItem));
         s_liveOverrides.AddOrUpdate(clonedItem, copy);
         lock (s_persistLock)
         {
