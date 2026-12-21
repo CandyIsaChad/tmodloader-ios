@@ -14,9 +14,10 @@ namespace ManagedProbe;
 ///
 /// Split across partial files:
 /// - IosDebugMenu.cs            (Core hooks, UI shell, Items, Player, World, NPCs, Buffs)
-/// - IosDebugMenu.ItemEditor.cs (Full Held/Slot Item Editor)
-/// - IosDebugMenu.Builder.cs    (World Brush, Box Fill/Excavate, Fishing Pond & Arena Presets)
-/// - IosDebugMenu.Tiles.cs      (Individual Tile Placer, Multi-Tile Stamp & Tile Inspector)
+/// - IosDebugMenu.ItemEditor.cs  (Terrasavr-style Visual Slot Grid & Stat Inspector)
+/// - IosDebugMenu.Persistence.cs (Per-character Persistent Item Override Sidecar JSON)
+/// - IosDebugMenu.Builder.cs     (World Brush, Box Fill/Excavate, Fishing Pond & Arena Presets)
+/// - IosDebugMenu.Tiles.cs       (Individual Tile Placer, Multi-Tile Stamp & Tile Inspector)
 /// </summary>
 public static partial class IosDebugMenu
 {
@@ -687,6 +688,9 @@ public static partial class IosDebugMenu
                 })));
             }
 
+            // 6. Install per-character item override persistence (EnterWorld + SavePlayer)
+            InstallPersistenceHooks(tml, hooks, ilHooks, log);
+
             s_installed = true;
             log("[DebugMenu] Installed In-Game Debug Menu (press F10 in-world; Items/Editor/Build/Player/World/NPCs/Buffs).");
         }
@@ -1090,6 +1094,7 @@ public static partial class IosDebugMenu
         }
 
         ResolveItemEditorHandles(s_itemType);
+        ResolvePersistenceHandles(tml);
         ResolveBuilderHandles(tml);
         ResolveTilePlacerHandles(tml);
 
@@ -1627,6 +1632,7 @@ public static partial class IosDebugMenu
         try
         {
             PollHotkeys();
+            TickPersistence();
 
             if (!IsGameMenu())
             {
@@ -1980,7 +1986,7 @@ public static partial class IosDebugMenu
                 : s_tab switch
                 {
                     DebugTab.Items => "L-Click: Spawn | Shift+L: Max | R-Click: x1 | R-Click Search: Clear",
-                    DebugTab.Editor => "Click number to type (Enter applies) | Shift+Stepper: x10 | Auto-syncs MP",
+                    DebugTab.Editor => "Terrasavr Grid: Pick any Inv/Equip/Bank slot | Emerald dot = persisted edit",
                     DebugTab.Build => "Pick a Brush/Box tool -> menu closes so you can paint/drag right in world (Esc exits)",
                     DebugTab.Tiles => "L-Click: Select | R-Click: Quick Place | Object/Stamp/Raw sync to MP server",
                     _ => "F10 / Esc: Close | Drag title bar to move | Drag bottom-right corner to resize",
@@ -2831,6 +2837,7 @@ public static partial class IosDebugMenu
         ClearBuilderState();
         ClearTilePlacerState();
         ClearTileCatalog();
+        ResetPersistenceSession();
         s_hoverItem = null;
         s_lastDrawMx = -1;
         s_lastDrawMy = -1;
