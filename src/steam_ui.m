@@ -13,6 +13,9 @@
 @property (nonatomic, strong) UIView *tabSteamView;
 @property (nonatomic, strong) UIView *tabWorkshopView;
 @property (nonatomic, strong) UIView *tabInstalledView;
+@property (nonatomic, strong) UIView *tabPs5SyncView;
+@property (nonatomic, strong) UITextField *ps5HostField;
+@property (nonatomic, strong) UITextField *ps5PortField;
 
 /* Setup tab labels & buttons */
 @property (nonatomic, strong) UILabel *coreClrStatusLabel;
@@ -255,7 +258,7 @@ static void on_steam_boot_done(bool ok) {
 - (void)buildLayout {
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
 
-    self.tabsControl = [[UISegmentedControl alloc] initWithItems:@[@"Setup", @"Steam", @"Workshop", @"Installed"]];
+    self.tabsControl = [[UISegmentedControl alloc] initWithItems:@[@"Setup", @"Steam", @"Workshop", @"Installed", @"PS5 Sync"]];
     self.tabsControl.translatesAutoresizingMaskIntoConstraints = NO;
     self.tabsControl.selectedSegmentIndex = 0;
     self.tabsControl.backgroundColor = [UIColor colorWithRed:0.12 green:0.15 blue:0.22 alpha:1.0];
@@ -344,6 +347,7 @@ static void on_steam_boot_done(bool ok) {
     [self buildSteamTabIn:contentHost];
     [self buildWorkshopTabIn:contentHost];
     [self buildInstalledTabIn:contentHost];
+    [self buildPs5SyncTabIn:contentHost];
     [self updateVisibleTab];
 }
 
@@ -669,6 +673,103 @@ static void on_steam_boot_done(bool ok) {
     ]];
 }
 
+- (void)buildPs5SyncTabIn:(UIView *)host {
+    UIScrollView *scroll = [[UIScrollView alloc] init];
+    self.tabPs5SyncView = scroll;
+    [self pinChild:scroll toHost:host];
+
+    UIStackView *stack = [[UIStackView alloc] init];
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 12.0;
+    [scroll addSubview:stack];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:4.0],
+        [stack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
+        [stack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],
+        [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-12.0],
+        [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor]
+    ]];
+
+    UIView *connCard = [self makeCardView];
+    UILabel *connTitle = [self makeLabelWithText:@"PS5 FTP Sync (ftpsrv :2121 -> /data/tmodloader)"
+                                            font:[UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold]
+                                           color:[UIColor whiteColor]];
+    UILabel *connHint = [self makeLabelWithText:@"Enter your PS5 LAN IP (with ftpsrv running on port 2121) to transfer characters (including F10 overrides), worlds, mods, or full Terraria Content directly over Wi-Fi."
+                                           font:[UIFont systemFontOfSize:12.5 weight:UIFontWeightRegular]
+                                          color:[UIColor colorWithWhite:0.78 alpha:1.0]];
+
+    self.ps5HostField = [self makeTextFieldWithPlaceholder:@"PS5 IP (e.g. 192.168.1.x)" secure:NO];
+    self.ps5HostField.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+    NSString *savedHost = [[NSUserDefaults standardUserDefaults] stringForKey:@"TMLPs5SyncHost"];
+    if (savedHost.length > 0) self.ps5HostField.text = savedHost;
+
+    self.ps5PortField = [self makeTextFieldWithPlaceholder:@"Port (2121)" secure:NO];
+    self.ps5PortField.keyboardType = UIKeyboardTypeNumberPad;
+    NSString *savedPort = [[NSUserDefaults standardUserDefaults] stringForKey:@"TMLPs5SyncPort"];
+    self.ps5PortField.text = savedPort.length > 0 ? savedPort : @"2121";
+
+    UIStackView *addrRow = [[UIStackView alloc] initWithArrangedSubviews:@[self.ps5HostField, self.ps5PortField]];
+    addrRow.axis = UILayoutConstraintAxisHorizontal;
+    addrRow.spacing = 8.0;
+    [self.ps5PortField.widthAnchor constraintEqualToConstant:110.0].active = YES;
+
+    UIStackView *connStack = [[UIStackView alloc] initWithArrangedSubviews:@[connTitle, connHint, addrRow]];
+    connStack.translatesAutoresizingMaskIntoConstraints = NO;
+    connStack.axis = UILayoutConstraintAxisVertical;
+    connStack.spacing = 8.0;
+    [connCard addSubview:connStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [connStack.topAnchor constraintEqualToAnchor:connCard.topAnchor constant:12.0],
+        [connStack.leadingAnchor constraintEqualToAnchor:connCard.leadingAnchor constant:14.0],
+        [connStack.trailingAnchor constraintEqualToAnchor:connCard.trailingAnchor constant:-14.0],
+        [connStack.bottomAnchor constraintEqualToAnchor:connCard.bottomAnchor constant:-12.0]
+    ]];
+
+    UILabel *savesSub = nil;
+    UIButton *exportSavesBtn = [self makeButtonWithTitle:@"Export Saves"
+                                                   color:[UIColor colorWithRed:0.16 green:0.54 blue:0.38 alpha:1.0]
+                                                  action:@selector(handlePs5ExportSaves)];
+    UIView *savesCard = [self makeSetupRowWithTitle:@"1. Characters, Worlds & F10 Overrides"
+                                        statusLabel:&savesSub
+                                             button:exportSavesBtn];
+    savesSub.text = @"Pushes Players/ (.plr, .tplr, .iosoverrides.json), Worlds/ and config.json";
+
+    UILabel *modsSub = nil;
+    UIButton *exportModsBtn = [self makeButtonWithTitle:@"Export Mods"
+                                                  color:[UIColor colorWithRed:0.22 green:0.46 blue:0.74 alpha:1.0]
+                                                 action:@selector(handlePs5ExportMods)];
+    UIView *modsCard = [self makeSetupRowWithTitle:@"2. Installed Mods & ModConfigs"
+                                       statusLabel:&modsSub
+                                            button:exportModsBtn];
+    modsSub.text = @"Pushes .tmod files, enabled.json and ModConfigs (skips unchanged files)";
+
+    UILabel *fullSub = nil;
+    UIButton *exportFullBtn = [self makeButtonWithTitle:@"Export All"
+                                                  color:[UIColor colorWithRed:0.56 green:0.32 blue:0.72 alpha:1.0]
+                                                 action:@selector(handlePs5ExportFull)];
+    UIView *fullCard = [self makeSetupRowWithTitle:@"3. Full Transfer (Terraria Content + Mods + Saves)"
+                                       statusLabel:&fullSub
+                                            button:exportFullBtn];
+    fullSub.text = @"Copies Terraria/Content/ + all mods, saves & Steam session to PS5";
+
+    UILabel *pullSub = nil;
+    UIButton *pullSavesBtn = [self makeButtonWithTitle:@"Pull Saves"
+                                                 color:[UIColor colorWithRed:0.32 green:0.42 blue:0.56 alpha:1.0]
+                                                action:@selector(handlePs5PullSaves)];
+    UIView *pullCard = [self makeSetupRowWithTitle:@"4. Pull Characters & Worlds from PS5 -> iPad"
+                                       statusLabel:&pullSub
+                                            button:pullSavesBtn];
+    pullSub.text = @"Downloads latest Players/ and Worlds/ back from PS5 to iPad";
+
+    [stack addArrangedSubview:connCard];
+    [stack addArrangedSubview:savesCard];
+    [stack addArrangedSubview:modsCard];
+    [stack addArrangedSubview:fullCard];
+    [stack addArrangedSubview:pullCard];
+}
+
 #pragma mark - Actions & Events
 
 - (void)updateVisibleTab {
@@ -677,6 +778,7 @@ static void on_steam_boot_done(bool ok) {
     self.tabSteamView.hidden = (idx != 1);
     self.tabWorkshopView.hidden = (idx != 2);
     self.tabInstalledView.hidden = (idx != 3);
+    self.tabPs5SyncView.hidden = (idx != 4);
 }
 
 - (void)handleTabChanged:(id)sender {
@@ -756,6 +858,42 @@ static void on_steam_boot_done(bool ok) {
 
 - (void)handleRefreshStatus {
     send_steam_json_command(@"get_status", @{});
+}
+
+- (NSDictionary *)ps5SyncTargetArgs:(NSString *)mode {
+    [self dismissKeyboard];
+    NSString *host = [self.ps5HostField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+    NSString *portStr = [self.ps5PortField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"2121";
+    int port = portStr.intValue > 0 ? portStr.intValue : 2121;
+    if (host.length > 0) {
+        [[NSUserDefaults standardUserDefaults] setObject:host forKey:@"TMLPs5SyncHost"];
+        [[NSUserDefaults standardUserDefaults] setObject:[NSString stringWithFormat:@"%d", port] forKey:@"TMLPs5SyncPort"];
+    }
+    return @{ @"host": host, @"port": @(port), @"mode": mode ?: @"saves" };
+}
+
+- (void)handlePs5ExportSaves {
+    NSDictionary *args = [self ps5SyncTargetArgs:@"saves"];
+    [self appendLog:[NSString stringWithFormat:@"[PS5Sync] Exporting Characters, Worlds & Overrides to %@:%@...", args[@"host"], args[@"port"]]];
+    send_steam_json_command(@"ps5_export", args);
+}
+
+- (void)handlePs5ExportMods {
+    NSDictionary *args = [self ps5SyncTargetArgs:@"mods"];
+    [self appendLog:[NSString stringWithFormat:@"[PS5Sync] Exporting Mods & ModConfigs to %@:%@...", args[@"host"], args[@"port"]]];
+    send_steam_json_command(@"ps5_export", args);
+}
+
+- (void)handlePs5ExportFull {
+    NSDictionary *args = [self ps5SyncTargetArgs:@"full"];
+    [self appendLog:[NSString stringWithFormat:@"[PS5Sync] Exporting full Terraria Content + Mods + Saves to %@:%@...", args[@"host"], args[@"port"]]];
+    send_steam_json_command(@"ps5_export", args);
+}
+
+- (void)handlePs5PullSaves {
+    NSDictionary *args = [self ps5SyncTargetArgs:@"pull_saves"];
+    [self appendLog:[NSString stringWithFormat:@"[PS5Sync] Pulling Characters & Worlds from %@:%@...", args[@"host"], args[@"port"]]];
+    send_steam_json_command(@"ps5_pull_saves", args);
 }
 
 - (void)handleDownloadTml {

@@ -235,6 +235,46 @@ public static class SteamBridge
                     });
                     return 0;
 
+                case "ps5_export":
+                    StartBackgroundOperation("ps5_export", cancelPreviousAuth: false, async ct =>
+                    {
+                        using var doc = JsonDocument.Parse(argsJson);
+                        string host = doc.RootElement.TryGetProperty("host", out var hEl) ? (hEl.GetString() ?? "") : "";
+                        int port = doc.RootElement.TryGetProperty("port", out var pEl) ? pEl.GetInt32() : 2121;
+                        string mode = doc.RootElement.TryGetProperty("mode", out var mEl) ? (mEl.GetString() ?? "saves") : "saves";
+
+                        await Ps5FtpSync.PushToPs5Async(
+                            s_docsDir,
+                            host,
+                            port,
+                            mode,
+                            Log,
+                            (frac, msg) => EmitProgress(frac, msg, busy: frac < 1.0),
+                            ct
+                        ).ConfigureAwait(false);
+                        EmitStatusSnapshot(busyOpOverride: null);
+                    });
+                    return 0;
+
+                case "ps5_pull_saves":
+                    StartBackgroundOperation("ps5_pull_saves", cancelPreviousAuth: false, async ct =>
+                    {
+                        using var doc = JsonDocument.Parse(argsJson);
+                        string host = doc.RootElement.TryGetProperty("host", out var hEl) ? (hEl.GetString() ?? "") : "";
+                        int port = doc.RootElement.TryGetProperty("port", out var pEl) ? pEl.GetInt32() : 2121;
+
+                        await Ps5FtpSync.PullSavesFromPs5Async(
+                            s_docsDir,
+                            host,
+                            port,
+                            Log,
+                            (frac, msg) => EmitProgress(frac, msg, busy: frac < 1.0),
+                            ct
+                        ).ConfigureAwait(false);
+                        EmitStatusSnapshot(busyOpOverride: null);
+                    });
+                    return 0;
+
                 default:
                     Log($"[SteamBridge] Unknown command '{cmd}'");
                     return 1;
